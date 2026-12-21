@@ -1,5 +1,6 @@
 {
-  "comment": "Sites CANDAI watch checks. Add or remove a site by pull request. expectJson: the reply must be JSON with these values.",
+  "comment": "Sites CANDAI watch checks. Add or remove a site by pull request. expectJson: the reply must be JSON with these values. expectEveryMinutes: how often the outside timer starts the check; used for the weekly count and the 'timer may have stopped' alert.",
+  "expectEveryMinutes": 15,
   "sites": [
     { "name": "candai.co.uk", "url": "https://candai.co.uk/" },
     { "name": "www.candai.co.uk", "url": "https://www.candai.co.uk/" },

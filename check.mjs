@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // CANDAI watch: checks CANDAI's public websites from outside the server (on GitHub's machines)
 // and sends a phone alert through ntfy only when a site goes down or comes back.
-// .github/workflows/watch.yml runs it every 15 minutes. No dependencies: Node 22's own fetch.
+// .github/workflows/watch.yml runs it: started every 15 minutes by the outside timer
+// (timer/worker.mjs), with GitHub's own timer as a backup. No dependencies: Node 22's own fetch.
 //
 // State (which sites were up, since when) lives in .watch-state/state.json, carried between
 // runs by the Actions cache. If an alert cannot be sent, the old state is kept and the run
@@ -13,6 +14,8 @@ import { pathToFileURL } from 'node:url';
 export const TIMEOUT_MS = 10_000;
 export const RETRY_DELAY_MS = 20_000;
 export const HEARTBEAT_DAYS = 7;
+export const TIMER_LATE_MIN_MINUTES = 90; // a gap shorter than this never counts as a stopped timer
+export const TIMER_ARM_RUNS = 3; // on-time runs in a row before a long gap can alert
 export const STATE_FILE = '.watch-state/state.json';
 const NTFY_TIMEOUT_MS = 15_000;
 const NTFY_MAX_BYTES = 3_500; // ntfy turns messages over 4,096 bytes into an attachment
@@ -76,13 +79,55 @@ export async function probe(site, { fetchImpl = fetch, timeoutMs = TIMEOUT_MS, r
   return probeOnce(site, { fetchImpl, timeoutMs });
 }
 
+/** expectEveryMinutes from sites.json: a whole number of minutes from 1 to 1440, or null (no timer alert). */
+export function expectEvery(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 1440 ? value : null;
+}
+
+/**
+ * Is the outside timer still starting the check on time? It only alerts once the timer has been seen
+ * working (TIMER_ARM_RUNS on-time runs in a row), so it stays quiet when no timer is set up. One alert
+ * when the gap gets long, and one "working again" once TIMER_ARM_RUNS runs in a row are on time again
+ * (so two backup runs that happen to come close together do not count as the timer being back).
+ */
+export function timerCheck(prev, now, every) {
+  const t = prev?.timer ?? {};
+  let streak = Number.isInteger(t.streak) && t.streak >= 0 ? t.streak : 0;
+  let lateSince = typeof t.lateSince === 'string' && Number.isFinite(Date.parse(t.lateSince)) ? t.lateSince : null;
+  const lastMs = Date.parse(prev?.checkedAt ?? '');
+  const nowMs = Date.parse(now);
+  if (!every || !Number.isFinite(lastMs) || lastMs > nowMs) return { timer: { streak: 0, lateSince: null }, late: false, back: false };
+  const gap = (nowMs - lastMs) / 60_000;
+  let late = false;
+  let back = false;
+  if (gap <= every * 2) {
+    streak++;
+    if (lateSince && streak >= TIMER_ARM_RUNS) {
+      back = true;
+      lateSince = null;
+    }
+  } else if (gap > Math.max(TIMER_LATE_MIN_MINUTES, every * 4)) {
+    if (streak >= TIMER_ARM_RUNS && !lateSince) {
+      late = true;
+      lateSince = now;
+    }
+    streak = 0;
+  } else if (lateSince) {
+    // While the timer counts as stopped, "working again" needs on-time runs in a row.
+    // (When it is fine, one late start does not undo the on-time runs before it.)
+    streak = 0;
+  }
+  return { timer: { streak, lateSince }, late, back, lastAt: prev.checkedAt, every };
+}
+
 /**
  * Compares this run with the saved state. Returns the new state, the changes to report and
  * whether the weekly "still watching" message is due. A site seen for the first time only
  * alerts if it is down. A missing, unreadable or future date for the last weekly message
- * makes it due now, so a bad state can never switch the weekly message off.
+ * makes it due now, so a bad state can never switch the weekly message off. The weekly message
+ * says how many checks really ran, so a timer that runs too rarely shows up there too.
  */
-export function decide(prev, results, now) {
+export function decide(prev, results, now, { every = null } = {}) {
   const sites = {};
   const changes = [];
   for (const r of results) {
@@ -94,7 +139,27 @@ export function decide(prev, results, now) {
   const last = Date.parse(prev?.heartbeatAt ?? '');
   const nowMs = Date.parse(now);
   const heartbeat = !Number.isFinite(last) || last > nowMs || nowMs - last >= HEARTBEAT_DAYS * 86_400_000;
-  return { state: { version: 1, sites, heartbeatAt: heartbeat ? now : prev.heartbeatAt }, changes, heartbeat };
+
+  // Checks since countingSince, not counting the run that started the count.
+  const since = Date.parse(prev?.countingSince ?? '');
+  const counting = Number.isFinite(since) && since <= nowMs && Number.isInteger(prev?.checks) && prev.checks >= 0;
+  const checks = counting ? prev.checks + 1 : 0;
+  const count = heartbeat && counting
+    ? { checks, since: prev.countingSince, expected: every ? Math.floor((nowMs - since) / (every * 60_000)) : null, every }
+    : null;
+  const restart = heartbeat || !counting;
+
+  const timer = timerCheck(prev, now, every);
+  const state = {
+    version: 1,
+    sites,
+    heartbeatAt: heartbeat ? now : prev.heartbeatAt,
+    checkedAt: now,
+    countingSince: restart ? now : prev.countingSince,
+    checks: restart ? 0 : checks,
+    timer: timer.timer,
+  };
+  return { state, changes, heartbeat, count, timer };
 }
 
 export function ukTime(iso) {
@@ -111,8 +176,11 @@ export function duration(fromIso, toIso) {
   return `${Math.floor(h / 24)} days`;
 }
 
-/** Builds the ntfy messages for one run: at most one for sites down, one for sites back, one weekly. */
-export function messages({ changes, heartbeat, state }, now) {
+/**
+ * Builds the ntfy messages for one run: at most one for sites down, one for sites back, one about the
+ * timer and one weekly.
+ */
+export function messages({ changes, heartbeat, state, count, timer }, now) {
   const out = [];
   const down = changes.filter((c) => !c.up);
   const back = changes.filter((c) => c.up);
@@ -130,12 +198,34 @@ export function messages({ changes, heartbeat, state }, now) {
       priority: 'default', tags: 'white_check_mark',
     });
   }
+  if (timer?.late) {
+    out.push({
+      title: 'Watch timer may have stopped',
+      body: `The uptime check last ran ${duration(timer.lastAt, now)} before this one (${ukTime(timer.lastAt)}). ` +
+        `It should run every ${timer.every} minutes. Until the timer is fixed, GitHub's own timer runs it, ` +
+        'often only a few times a day, so an outage can go unnoticed for hours. Look at the Cloudflare timer: ' +
+        'Workers, candai-watch-timer, Settings, Trigger Events. If it shows errors, its GitHub key may have ' +
+        'run out: see README, "Outside timer".',
+      priority: 'default', tags: 'hourglass',
+    });
+  }
+  if (timer?.back) {
+    out.push({
+      title: 'Watch timer working again',
+      body: `The uptime check runs every ${timer.every} minutes again.`,
+      priority: 'low', tags: 'white_check_mark',
+    });
+  }
   if (heartbeat) {
     const all = Object.values(state.sites);
     const stillDown = all.filter((s) => !s.up);
+    const ran = count
+      ? `${count.checks} checks since ${ukTime(count.since)}` +
+        (count.expected ? ` (every ${count.every} minutes would be ${count.expected})` : '') + '. '
+      : '';
     out.push({
       title: 'CANDAI watch: still watching',
-      body: `${all.length} sites checked every 15 minutes. ` +
+      body: `${all.length} site${all.length === 1 ? '' : 's'}. ${ran}` +
         (stillDown.length ? `Down now: ${stillDown.map((s) => `${s.name} (since ${ukTime(s.since)})`).join(', ')}.` : 'All answering now.') +
         ' This message comes once a week. If it stops, the watch has stopped.',
       priority: 'low', tags: 'eyes',
@@ -219,7 +309,9 @@ export function loadState(file = STATE_FILE) {
 
 /** One full run. Returns the exit code. */
 export async function run({
-  sites = JSON.parse(readFileSync('sites.json', 'utf8')).sites,
+  configFile = 'sites.json',
+  sites,
+  every,
   topic = process.env.NTFY_TOPIC ?? '',
   clickUrl = process.env.RUN_URL,
   stateFile = STATE_FILE,
@@ -228,6 +320,11 @@ export async function run({
   sleep,
   log = console.log,
 } = {}) {
+  if (!sites) {
+    const config = JSON.parse(readFileSync(configFile, 'utf8'));
+    sites = config.sites;
+    every ??= expectEvery(config.expectEveryMinutes);
+  }
   const results = await Promise.all(
     sites.map(async (s) => ({ name: s.name, url: s.url, ...(await probe(s, { fetchImpl, sleep })) })),
   );
@@ -236,7 +333,7 @@ export async function run({
   const ntfyTopic = readTopic(topic, log);
   if (ntfyTopic === null) return 1;
   if (!ntfyTopic) return 0;
-  const decision = decide(loadState(stateFile), results, now);
+  const decision = decide(loadState(stateFile), results, now, { every: expectEvery(every) });
   const msgs = messages(decision, now);
   try {
     for (const m of msgs) {

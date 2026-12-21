@@ -5,7 +5,7 @@ Each sends a phone alert through [ntfy](https://ntfy.sh) **only when something c
 
 | Check | How often | What it alerts on |
 |---|---|---|
-| Uptime ([`check.mjs`](check.mjs)) | every 15 minutes | a site goes down or comes back |
+| Uptime ([`check.mjs`](check.mjs)) | every 15 minutes, started by the [outside timer](#outside-timer-one-time) | a site goes down or comes back |
 | Website ([`site-health.mjs`](site-health.mjs)) | daily | new broken pages or links, missing search basics, banned words, offer dates that have passed |
 | Domains ([`domains.mjs`](domains.mjs)) | daily | a certificate about to run out, or a DNS or email record that changed |
 
@@ -27,7 +27,12 @@ What you get on your phone:
 - **DOWN: CRM, Agent OS**: one message per run, listing the sites that just went down and why
   (for example "connection refused" or "HTTP 502").
 - **Back up: CRM**: when a site answers again, with how long it was down.
-- **CANDAI watch: still watching**: once a week. **If this stops arriving, the watch has stopped.**
+- **CANDAI watch: still watching**: once a week, with how many checks really ran that week
+  (for example "671 checks since Mon 14 Dec, 18:00 (every 15 minutes would be 672)").
+  **If this stops arriving, the watch has stopped.**
+- **Watch timer may have stopped**: the outside timer was working, then the check did not run for
+  over 90 minutes. This can only be noticed at the next run started by GitHub's own timer, which
+  can be hours or even days later. You get **Watch timer working again** when it is back.
 
 A site that stays down does not alert again every 15 minutes. A second site going down still
 alerts. A failed check is tried again after 20 seconds before it counts, so one blip does not wake you.
@@ -104,12 +109,53 @@ Settings are in [`domains.json`](domains.json).
 Until the secret is set, the checks still run and show their results in the run log,
 but send nothing and save nothing.
 
+## Outside timer (one time)
+
+GitHub's own timer is "best effort": it often runs a frequent schedule only a few times a day.
+So a free [Cloudflare Worker](timer/worker.mjs) starts the uptime check every 15 minutes instead.
+GitHub's own timer stays on as a backup.
+
+The timer holds one GitHub key, for this repo's workflow runs only. If someone stole it, they could
+start, stop, re-run or delete this repo's check runs, wipe their saved state, or switch the checks
+off. They could not change any code, and they could not read the alert topic, because nothing in
+this repo prints it.
+
+1. **Make the key.** Open
+   [this link](https://github.com/settings/personal-access-tokens/new?name=candai-watch%20timer&description=Lets%20the%20Cloudflare%20timer%20start%20the%20uptime%20check&target_name=candicejonesmark-afk&expires_in=366&actions=write).
+   Under **Repository access**, choose **Only select repositories** and pick **candai-watch**.
+   **Never choose "All repositories"**: that would open your other repos too. Before you click
+   **Generate token**, the page must show: 1 repository (candai-watch), **Actions: Read and write**,
+   **Metadata: Read-only**, and nothing else. Copy the key. Don't paste it anywhere except step 5.
+2. **Make a free Cloudflare account** at [dash.cloudflare.com](https://dash.cloudflare.com/sign-up).
+   The Workers Free plan is the default, so there is nothing to buy. Turn on two-step sign-in
+   (**My Profile → Authentication**), because the account will hold the key.
+3. **Make the Worker.** Go to **Workers & Pages → Create**, start from **Hello World**, name it
+   `candai-watch-timer` and click **Deploy**. Then **Edit code**: delete everything, paste the whole of
+   [`timer/worker.mjs`](timer/worker.mjs), and click **Deploy**.
+4. **Close its web address.** In the Worker, **Settings → Domains & Routes**: on `workers.dev`,
+   click **Disable**, and do the same for **Preview URLs** if shown. The timer does not need them.
+5. **Give it the key.** **Settings → Variables and Secrets → Add**. Type: **Secret**.
+   Name: `GITHUB_TOKEN`. Value: paste the key. Click **Deploy**.
+6. **Start the timer.** **Settings → Trigger Events → Add → Cron Triggers**. Enter
+   `2,17,32,47 * * * *` (every 15 minutes, UTC; different minutes from GitHub's own timer) and add it.
+7. **Check it.** Within 30 minutes, **Actions → watch** in this repo shows runs started by
+   **workflow_dispatch**, one every 15 minutes. If not, the Worker's **Settings → Trigger Events →
+   View events** shows the error.
+
+The key lasts a year. GitHub says it emails you when a key is about to run out: make a new key with
+step 1, replace the secret in step 5, then delete the old key.
+
+**If the key leaks:** delete it straight away at
+[github.com/settings/personal-access-tokens](https://github.com/settings/personal-access-tokens),
+then make a new one with step 1 and replace the secret in step 5.
+
 **If "still watching" stops arriving:** open the **Actions** tab. If a workflow says it is disabled,
 click **Enable workflow**. If the runs are red, open the newest one to see why.
 
-**To pause a check:** Actions → pick the workflow → **⋯ → Disable workflow**. This only lasts until
-the next Monday, because the `keepalive` job switches it back on. To stop a check for good, remove
-it by pull request.
+**To pause a check:** Actions → pick the workflow → **⋯ → Disable workflow**. The daily checks switch
+back on the next Monday (the `keepalive` job does that). The uptime watch stays off until you click
+**Enable workflow**, and the timer's starts fail meanwhile. To stop a check for good, remove it by
+pull request.
 
 ## How it works
 
@@ -121,6 +167,9 @@ it by pull request.
   [`failed.mjs`](failed.mjs) sends a fixed one, so a daily check cannot fail quietly.
 - Text from web pages and DNS is cleaned before it reaches the run log or your phone, so it can
   never act as a GitHub command, and web addresses in alerts are not clickable.
+- The [outside timer](timer/worker.mjs) asks GitHub to run `watch.yml` every 15 minutes. The check
+  saves the time of each run, so it notices when the gaps get long and says so. The timer's starts
+  never run the `keepalive` job.
 - The `keepalive` job in `watch.yml` switches both schedules back on every Monday. GitHub turns
   schedules off in public repos after 60 days with no activity.
 - Every action is pinned to a full commit. The token can only read the repo; only `keepalive`
@@ -128,8 +177,9 @@ it by pull request.
 
 ## Limits
 
-- GitHub can start scheduled runs late, or skip them when it is busy. Alerts can be slower than
-  15 minutes, so this is a backstop, not instant monitoring.
+- GitHub can start runs late when it is busy, and its own timer often skips most of them, which is
+  why the outside timer exists. Alerts can still be slower than 15 minutes, so this is a backstop,
+  not instant monitoring.
 - It checks from outside only. It cannot see inside the server.
 - The website check reads the HTML the server sends. Text added later by scripts in the browser is
   not checked. The banned-word and offer-date checks are a safety net, not a full proofread.
