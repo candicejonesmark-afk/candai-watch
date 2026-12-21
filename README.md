@@ -39,18 +39,24 @@ alerts. A failed check is tried again after 20 seconds before it counts, so one 
 
 ## Website check (daily)
 
-Reads the sitemap of www.candai.co.uk and checks every page it lists (up to 400), then every
+Reads the sitemap of www.candai.co.uk and checks every page it lists (up to 1,000), then every
 other address on the site that those pages link to: pages, images, styles and scripts. It looks for:
 
 - pages that do not load, and broken links on the site itself (links to other websites are not checked)
 - sitemap addresses that redirect somewhere else
 - a missing page title or description, and pages without exactly one main heading (h1)
-- CANDAI's banned marketing words and claims
+- CANDAI's banned marketing words and claims, on pages in English (the words are English: in French,
+  "unique" just means "single")
 - dates that have passed, written next to offer words such as "ends" or "until"
 
 The **first run** sends one summary ("Website check: first full check done") and lists everything in
 the run log. After that you only hear about **new** problems, one message per run. A page that does
 not answer, or answers with a server error, is only reported if it happens two days in a row.
+
+After a change to the check itself (its address, hosts or caps in `site-health.json`, or the
+`RULES` number in `site-health.mjs`), the next run sends one summary again, "Website check: new
+starting point", instead of an alert about everything it can now see. Raise `RULES` with any change
+to what it looks for.
 
 It is slow on purpose: one request at a time, half a second apart (longer if robots.txt asks or the
 site says it is busy), and it skips anything robots.txt asks it to skip. It never follows a redirect
@@ -67,6 +73,9 @@ Other messages it can send:
 - **Website check ran out of time** (low priority): it reached its 20-minute limit with more than a
   quarter of the site unchecked. It starts at a different page each day, so the same pages are not
   always missed. Sent once when it starts happening, not every day.
+- **Website check skips part of the site** (low priority): the sitemap lists more pages than the
+  page cap in `site-health.json`, or the pages link to more addresses than the link cap. The rest
+  is never checked until the cap is raised. Sent once when it starts happening.
 - **Website check stopped** (low priority): it crashed or hit the workflow's time limit.
 
 ## Domain check (daily)

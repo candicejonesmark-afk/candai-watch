@@ -4,9 +4,10 @@
 //   - pages that do not load, and broken links, images, styles and scripts on the site itself
 //   - sitemap addresses that redirect somewhere else
 //   - missing search basics: a title, a description and one main heading (h1)
-//   - banned marketing words, and offer dates that have already passed
+//   - banned marketing words (on pages in English), and offer dates that have already passed
 // It sends a phone alert (ntfy) only about problems that are new since the last run; the first run
-// sends one summary instead. .github/workflows/daily.yml runs it with the settings in site-health.json.
+// sends one summary instead, and so does the first run after its settings or checks change.
+// .github/workflows/daily.yml runs it with the settings in site-health.json.
 // Read-only: GET and HEAD requests only, one at a time, with a pause before each. It follows redirects
 // itself and never leaves the site or enters a part robots.txt closes. No dependencies.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -22,6 +23,8 @@ const MAX_SITEMAPS = 20;
 const MAX_HOPS = 5; // redirects followed for one address
 const MAX_DELAY_MS = 10_000;
 const MAX_TAG = 4_000; // a start tag longer than this is ignored
+const DEFAULT_MAX_PAGES = 400;
+const DEFAULT_MAX_LINKS = 600;
 const MAX_OFFERS = 3; // old offer dates reported for one page
 
 // Banned words and claims from CANDAI's marketing rules: the same patterns as the CANDAI OS
@@ -188,6 +191,7 @@ export function extract(html, pageUrl) {
   const title = firstInner(body, 'title');
   const meta = tags(body, 'meta').find((a) => (a.name ?? '').toLowerCase() === 'description');
   return {
+    lang: (tags(clean, 'html')[0]?.lang ?? '').trim().toLowerCase(),
     title: title === null ? '' : squash(dropTags(title)),
     description: (meta?.content ?? '').replace(/\s+/g, ' ').trim(),
     h1Count: (body.match(/<h1\b/gi) ?? []).length,
@@ -464,8 +468,8 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     }
   };
   const timeoutMs = config.timeoutMs ?? 15_000;
-  const maxPages = config.maxPages ?? 400;
-  const maxLinks = config.maxLinks ?? 600;
+  const maxPages = config.maxPages ?? DEFAULT_MAX_PAGES;
+  const maxLinks = config.maxLinks ?? DEFAULT_MAX_LINKS;
   const deadline = clock() + (config.maxMinutes ?? 20) * 60_000;
   const notes = [];
   const problems = {};
@@ -474,6 +478,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   };
   const checked = new Set();
   const unchecked = new Set();
+  const capped = []; // parts of the site left out by a cap in site-health.json, said once on the phone
   let requests = 0;
   let delayMs = config.delayMs ?? 500;
   const startDelayMs = delayMs;
@@ -587,6 +592,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   let pagesIncomplete = false;
   if (pages.length > maxPages) {
     notes.push(`The sitemap lists ${pages.length} pages; checked the first ${maxPages} (page cap).`);
+    capped.push(`The sitemap lists ${pages.length} pages and the page cap (maxPages) is ${maxPages}`);
     for (const url of pages.slice(maxPages)) unchecked.add(url);
     pagesIncomplete = true;
   }
@@ -613,6 +619,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   let linksRequested = 0;
   let external = 0;
   let truncated = 0;
+  let otherLanguage = 0;
 
   // 2. Every page in the sitemap, starting at a different page each day, so a run that reaches its time
   // limit does not always miss the same pages.
@@ -669,7 +676,10 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     if (!page.title) add('title', url, url, '');
     if (!page.description) add('description', url, url, '');
     if (page.h1Count !== 1) add('h1', url, url, page.h1Count ? `has ${page.h1Count}` : 'has none');
-    for (const hit of bannedHits(`${page.title} ${page.description} ${page.text}`)) add('banned', url, `${url}|${hit.word}`, `“${hit.word}”: ${hit.excerpt}`);
+    // The banned words are English words: in French, "unique" just means "single".
+    if (isEnglish(page.lang)) {
+      for (const hit of bannedHits(`${page.title} ${page.description} ${page.text}`)) add('banned', url, `${url}|${hit.word}`, `“${hit.word}”: ${hit.excerpt}`);
+    } else otherLanguage++;
     for (const d of staleOfferDates(page.text, today)) add('offer', url, `${url}|${d.date}`, d.excerpt);
     for (const target of [...page.links, ...page.assets].map(upgrade)) {
       if (!onSite(target)) {
@@ -700,6 +710,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   const targets = [...linkedFrom.keys()];
   if (targets.length > maxLinks) {
     notes.push(`${targets.length} other addresses on the site are linked; checked the first ${maxLinks} (link cap).`);
+    capped.push(`${targets.length} other addresses on the site are linked and the link cap (maxLinks) is ${maxLinks}`);
     for (const target of targets.slice(maxLinks)) unchecked.add(target);
   }
   for (const target of targets.slice(0, maxLinks)) {
@@ -741,12 +752,39 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   if (actions.size) notes.push(`${actions.size} links that can change something (log out, add to basket...) were not requested.`);
   if (truncated) notes.push(`${truncated} pages are bigger than ${MAX_BYTES / 1_000_000} MB; only the first ${MAX_BYTES / 1_000_000} MB of each was read.`);
   if (external) notes.push(`${external} links to other websites were not checked.`);
+  if (otherLanguage) notes.push(`${otherLanguage} pages are not in English (their <html lang>), so the banned words, which are English, were not looked for there.`);
   // More than a quarter left unchecked for lack of time means the check is not doing its job.
   const asked = requested + linksRequested + outOfTime;
   const short = outOfTime && (requested === 0 || outOfTime / asked > 0.25)
     ? `${outOfTime} of ${asked} addresses were not checked: the run reached its ${config.maxMinutes ?? 20}-minute limit`
     : null;
-  return { pages: requested, requests, problems, checked, unchecked, pagesIncomplete, complete: unchecked.size === 0, short, notes };
+  return {
+    pages: requested, requests, problems, checked, unchecked, pagesIncomplete, complete: unchecked.size === 0, short,
+    capped: capped.length ? capped.join('; ') : null, notes,
+  };
+}
+
+/** A page counts as English when its <html lang> says so, or says nothing. */
+export const isEnglish = (lang) => !lang || /^en(?:[-_]|$)/i.test(lang);
+
+// Raise RULES whenever a change to the checks below would show problems that were there all along
+// as new (a new check, a wider rule) or hide old ones. The next run then quietly starts afresh
+// instead of alerting about everything at once.
+export const RULES = 2;
+
+/**
+ * What the saved problems were measured against: the checks and the part of the site in scope.
+ * The pause and the time limit are left out: they change how much one run gets through, and pages
+ * a run misses keep their last result.
+ */
+export function scopeOf(config) {
+  return JSON.stringify({
+    rules: RULES,
+    start: config.start,
+    hosts: [...(config.hosts ?? [new URL(config.start).host])].map((h) => h.toLowerCase()).sort(),
+    maxPages: config.maxPages ?? DEFAULT_MAX_PAGES,
+    maxLinks: config.maxLinks ?? DEFAULT_MAX_LINKS,
+  });
 }
 
 /**
@@ -756,17 +794,21 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
  * - A saved problem that is gone counts as fixed, unless its address was not checked this time
  *   (or, for a broken link, some pages were not checked, so the link may still be there): then it
  *   is kept as it was, so it cannot "come back" as new on a later run.
- * - A run that left a large part unchecked for lack of time is reported once, when it starts.
+ * - A run that left a large part unchecked for lack of time is reported once, when it starts; so is
+ *   a cap in site-health.json that leaves part of the site out.
+ * - If the scope changed (see scopeOf), this run is a new starting point: one summary, no "new" alerts.
+ *   Possible blips still wait a run, as on the first run.
  */
-export function decide(prev, result, now) {
+export function decide(prev, result, now, { scope = null } = {}) {
   const had = prev?.problems ?? null;
+  const rescope = Boolean(had) && (prev.scope ?? null) !== scope;
   const next = {};
   const fresh = [];
   for (const [key, p] of Object.entries(result.problems)) {
     const before = had?.[key];
     const entry = { kind: p.kind, url: p.url, detail: p.detail, since: before?.since ?? now };
     if (p.transient && !before) entry.pending = true;
-    else if (had && (!before || before.pending)) fresh.push(entry);
+    else if (had && !rescope && (!before || before.pending)) fresh.push(entry);
     next[key] = entry;
   }
   let fixed = 0;
@@ -777,9 +819,11 @@ export function decide(prev, result, now) {
     else if (!p.pending) fixed++;
   }
   const short = result.short ?? null;
+  const capped = result.capped ?? null;
   return {
-    state: { version: 1, checkedAt: now, problems: next, short: Boolean(short) },
-    fresh, fixed, baseline: !had, short, shortNew: Boolean(short) && !prev?.short,
+    state: { version: 1, checkedAt: now, scope, problems: next, short: Boolean(short), capped: Boolean(capped) },
+    fresh, fixed, baseline: !had, rescope, short, shortNew: Boolean(short) && !prev?.short,
+    capped, cappedNew: Boolean(capped) && !prev?.capped,
   };
 }
 
@@ -795,16 +839,18 @@ export function counts(problems) {
 }
 
 /**
- * At most two messages a run: a summary the first time, then only new problems; and a quiet note when
- * the run starts reaching its time limit before checking most of the site.
+ * At most three messages a run: a summary the first time (and after a change to the check), then only
+ * new problems; a quiet note when the run starts reaching its time limit before checking most of the
+ * site; and a quiet note when a cap in site-health.json starts leaving part of the site out.
  */
 export function messages(decision, { pages, hosts }) {
   const out = [];
-  if (decision.baseline) {
+  if (decision.baseline || decision.rescope) {
     const all = Object.values(decision.state.problems).filter((p) => !p.pending);
     out.push({
-      title: 'Website check: first full check done',
-      body: `${pages} pages checked. ` + (all.length ? `Found now: ${counts(all)}.` : 'No problems found.') +
+      title: decision.baseline ? 'Website check: first full check done' : 'Website check: new starting point',
+      body: (decision.baseline ? '' : 'The check itself changed, so this run is its new starting point. ') +
+        `${pages} pages checked. ` + (all.length ? `Found now: ${counts(all)}.` : 'No problems found.') +
         ' From now on you only hear about new problems. The full list is in the run log.',
       priority: 'low', tags: 'mag',
     });
@@ -825,6 +871,14 @@ export function messages(decision, { pages, hosts }) {
       body: `${decision.short}. It starts at a different page each day, and pages it misses keep their last result. ` +
         'If this keeps happening, the site may be slow, or the limits in site-health.json need raising.',
       priority: 'low', tags: 'hourglass',
+    });
+  }
+  if (decision.cappedNew) {
+    out.push({
+      title: 'Website check skips part of the site',
+      body: `${decision.capped}, so the rest is never checked. To check everything, raise the cap in ` +
+        'site-health.json by pull request. Sent once, not every day.',
+      priority: 'low', tags: 'scissors',
     });
   }
   return out;
@@ -888,7 +942,7 @@ export async function run({
   const ntfyTopic = readTopic(topic, log);
   if (ntfyTopic === null) return 1;
   if (!ntfyTopic) return 0;
-  const decision = decide(loadState(stateFile), result, now.toISOString());
+  const decision = decide(loadState(stateFile), result, now.toISOString(), { scope: scopeOf(config) });
   const msgs = messages(decision, { pages: result.pages, hosts });
   try {
     for (const m of msgs) {
