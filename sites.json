@@ -1,0 +1,10 @@
+{
+  "comment": "Sites CANDAI watch checks. Add or remove a site by pull request. expectJson: the reply must be JSON with these values.",
+  "sites": [
+    { "name": "candai.co.uk", "url": "https://candai.co.uk/" },
+    { "name": "CRM", "url": "https://crm.candai.co.uk/" },
+    { "name": "Agent OS", "url": "https://agent.candai.co.uk/healthz", "expectJson": { "ok": true } },
+    { "name": "nrg.candai.co.uk", "url": "https://nrg.candai.co.uk/" },
+    { "name": "CANDAI OS", "url": "https://os.candai.co.uk/healthz", "expectJson": { "ok": true } }
+  ]
+}
