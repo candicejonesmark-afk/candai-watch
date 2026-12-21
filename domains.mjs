@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
-import { describeError, oneLine, readTopic, sendNtfy } from './check.mjs';
+import { describeError, markHandled, oneLine, readTopic, sendNtfy } from './check.mjs';
 
 export const STATE_FILE = '.domain-state/state.json';
 const DAY = 86_400_000;
@@ -67,8 +67,10 @@ export function ukDay(iso) {
 }
 
 /**
- * ok, expiring, expired, invalid or unreachable. "expiring" = fewer than warnDays left, or fewer than a
- * quarter of the certificate's lifetime for short-lived certificates (they renew later, by design).
+ * ok, expiring, expiring-7, expiring-2, expired, invalid or unreachable. "expiring" = fewer than warnDays
+ * left, or fewer than a quarter of the certificate's lifetime for short-lived certificates (they renew
+ * later, by design). "expiring-7" and "expiring-2" = under half and under a seventh of that (7 and 2 days
+ * for a normal certificate), so a renewal that keeps failing alerts again before it runs out.
  */
 export function certStatus(info, now, warnDays = 14) {
   if (!info.reachable) return { status: 'unreachable', detail: info.error };
@@ -81,14 +83,23 @@ export function certStatus(info, now, warnDays = 14) {
   const warnAt = Number.isFinite(lifetime) && lifetime > 0 ? Math.min(warnDays, lifetime / 4) : warnDays;
   const days = Math.floor(left);
   const when = `${days} day${days === 1 ? '' : 's'}, ${ukDay(info.validTo)}`;
+  if (left < warnAt / 7) return { status: 'expiring-2', detail: `runs out in ${when}` };
+  if (left < warnAt / 2) return { status: 'expiring-7', detail: `runs out in ${when}` };
   if (left < warnAt) return { status: 'expiring', detail: `runs out in ${when}` };
   return { status: 'ok', detail: `valid for ${when}` };
 }
 
 const lower = (s) => String(s).toLowerCase().replace(/\.$/, '');
-// DNS text can hold any byte. Control characters are written as \u escapes, so a record can never
-// start a new line in the run log (where a line starting with "::" is a GitHub command) or the alert.
-export const printable = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+// DNS text can hold any byte. Control and invisible format characters are written as \u escapes, so a
+// record can never start a new line in the run log (where a line starting with "::" is a GitHub command)
+// or hide a change, and "##[" (an older GitHub command form that works anywhere in a line) becomes "##\u005b".
+const escape = (c) => {
+  const n = c.codePointAt(0);
+  return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
+};
+export const printable = (s) => String(s)
+  .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|\p{Cf}/gu, escape)
+  .replace(/##\[/g, '##\\u005b');
 const READ = {
   A: (r, n) => r.resolve4(n),
   AAAA: (r, n) => r.resolve6(n),
@@ -167,7 +178,9 @@ export async function confirmChanges(records, saved, resolver, opts = {}) {
 /**
  * Compares this run with the saved copy. No saved copy = first run (baseline).
  * - DNS: a record whose value differs from the saved one is a change. A record that could not be
- *   read keeps its saved value. A record new to the settings is saved quietly.
+ *   read (or that the two DNS servers disagree on) keeps its saved value; if that happens two runs
+ *   in a row it alerts once ("stuck"), until the record reads normally again. A record new to the
+ *   settings is saved quietly.
  * - Certificates: an alert when the status changes; a certificate seen for the first time alerts
  *   only if it is not ok. An address that cannot be reached keeps its saved status (outages are
  *   the uptime watch's job).
@@ -175,10 +188,15 @@ export async function confirmChanges(records, saved, resolver, opts = {}) {
 export function decide(prev, { records, certs }, now) {
   const changes = [];
   const nextRecords = {};
+  const failing = {};
+  const stuck = [];
   for (const [key, r] of Object.entries(records)) {
     const before = prev?.records?.[key];
     if (!r.ok) {
       if (before) nextRecords[key] = before;
+      const was = prev?.failing?.[key];
+      failing[key] = { since: was?.since ?? now, error: r.error, alerted: Boolean(was) };
+      if (was && !was.alerted) stuck.push({ key, error: r.error, since: was.since });
       continue;
     }
     nextRecords[key] = r.values;
@@ -196,13 +214,13 @@ export function decide(prev, { records, certs }, now) {
     const was = before?.status ?? 'ok';
     if (c.status !== was) certChanges.push({ host, status: c.status, detail: c.detail, was });
   }
-  return { state: { version: 1, checkedAt: now, records: nextRecords, certs: nextCerts }, changes, certChanges, baseline: !prev };
+  return { state: { version: 1, checkedAt: now, records: nextRecords, certs: nextCerts, failing }, changes, stuck, certChanges, baseline: !prev };
 }
 
 const show = (values) => (values.length ? values.join(' | ') : '(none)');
 
-/** At most four messages a run: first-run note, DNS changes, certificate problems, certificates fixed. */
-export function messages({ changes, certChanges, baseline, state }) {
+/** At most five messages a run: first-run note, DNS changes, records stuck, certificate problems, certificates fixed. */
+export function messages({ changes, stuck = [], certChanges, baseline, state }) {
   const out = [];
   if (baseline) {
     const records = Object.keys(state.records).length;
@@ -222,6 +240,18 @@ export function messages({ changes, certChanges, baseline, state }) {
         (n > 6 ? `\n\n…and ${n - 6} more in the run log.` : '') +
         '\n\nIf you made this change, you can ignore this. If not, check the DNS for candai.co.uk in IONOS now.',
       priority: 'high', tags: 'warning',
+    });
+  }
+  if (stuck.length) {
+    const n = stuck.length;
+    out.push({
+      title: n === 1 ? `DNS check stuck: ${stuck[0].key}` : `DNS check stuck: ${n} records`,
+      body: stuck.slice(0, 6).map((s) => `${s.key}: ${s.error} (since ${ukDay(s.since)})`).join('\n') +
+        (n > 6 ? `\n…and ${n - 6} more in the run log.` : '') +
+        '\n\nThese could not be checked two days running, so a change could be hiding. "The two DNS servers ' +
+        'disagree" can mean a change is still spreading, or that DNS was changed in one place only. ' +
+        'If you did not change DNS, check the DNS for candai.co.uk in IONOS.',
+      priority: 'default', tags: 'warning',
     });
   }
   const bad = certChanges.filter((c) => c.status !== 'ok');
@@ -321,4 +351,5 @@ export async function run({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await run();
+  if (process.exitCode) markHandled('domains');
 }

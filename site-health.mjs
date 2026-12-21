@@ -12,7 +12,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describeError, oneLine, readTopic, sendNtfy } from './check.mjs';
+import { describeError, markHandled, oneLine, readTopic, sendNtfy } from './check.mjs';
 
 export const STATE_FILE = '.site-state/state.json';
 export const AGENT = 'candai-watch';
@@ -22,6 +22,7 @@ const MAX_SITEMAPS = 20;
 const MAX_HOPS = 5; // redirects followed for one address
 const MAX_DELAY_MS = 10_000;
 const MAX_TAG = 4_000; // a start tag longer than this is ignored
+const MAX_OFFERS = 3; // old offer dates reported for one page
 
 // Banned words and claims from CANDAI's marketing rules: the same patterns as the CANDAI OS
 // marketing checker (scripts/marketing/check-content.mjs).
@@ -200,8 +201,9 @@ export function extract(html, pageUrl) {
   };
 }
 
+// Excerpts go to the phone, so a web address in one is made unclickable ("https[:]//").
 const around = (text, index, length, pad = 45) =>
-  `…${text.slice(Math.max(0, index - pad), index + length + pad).trim()}…`;
+  `…${text.slice(Math.max(0, index - pad), index + length + pad).trim()}…`.replace(/\b(https?|ftp):\/\//gi, '$1[:]//');
 
 /** Banned words in public text: one hit per word, with a few words around it. */
 export function bannedHits(text) {
@@ -229,11 +231,14 @@ function isoDate(y, m, d) {
 /** UK calendar date (YYYY-MM-DD) of a moment. */
 export const ukDate = (when) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(when);
 
-/** Dates before `today` (YYYY-MM-DD) that sit next to offer words ("ends", "until"...): a likely stale offer. */
+/**
+ * Dates before `today` (YYYY-MM-DD) that sit next to offer words ("ends", "until"...): a likely stale
+ * offer. At most MAX_OFFERS a page, so a page full of dates cannot flood the results.
+ */
 export function staleOfferDates(text, today) {
   const found = new Map();
   const consider = (iso, m) => {
-    if (!iso || iso >= today || found.has(iso)) return;
+    if (!iso || iso >= today || found.has(iso) || found.size >= MAX_OFFERS) return;
     const window = text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 60);
     if (OFFER_WORDS.test(window)) found.set(iso, { date: iso, excerpt: around(text, m.index, m[0].length) });
   };
@@ -389,10 +394,11 @@ export async function request(url, { fetchImpl = fetch, method = 'GET', timeoutM
   }
 }
 
-const shortUrl = (url, hosts) => {
+/** An address on the site as its path; anything else (another website, or http:// on an https site) in full. */
+const shortUrl = (url, hosts, scheme = 'https:') => {
   try {
     const u = new URL(url);
-    return hosts.includes(u.host) ? `${u.pathname}${u.search}` : url;
+    return hosts.includes(u.host) && u.protocol === scheme ? `${u.pathname}${u.search}` : url;
   } catch {
     return url;
   }
@@ -411,7 +417,7 @@ const noClearAnswer = (r) => r.status === 429 || serverSide(r);
 
 /**
  * Reads the sitemap, then checks every page it lists and every other address on the site that those
- * pages link to. Returns { pages, requests, problems, checked, unchecked, pagesIncomplete, notes }:
+ * pages link to. Returns { pages, requests, problems, checked, unchecked, pagesIncomplete, short, notes }:
  *   problems   "kind|key" -> { kind, url, detail, transient }. transient = no answer or a server error,
  *              which may be a blip, so decide() waits for a second sighting before alerting.
  *   checked    addresses that gave a clear answer this run.
@@ -419,17 +425,42 @@ const noClearAnswer = (r) => r.status === 429 || serverSide(r);
  *              down, no clear answer, out of time). decide() keeps their old problems as they were.
  *   pagesIncomplete  some sitemap pages were not checked for a reason other than robots.txt, so a
  *              link that was not seen this time may still be there.
+ *   short      why a large part was not checked for lack of time, or null.
  * Throws a CrawlError when robots.txt or the sitemap cannot be read, or when most pages fail, are
  * refused or are closed by robots.txt. Nothing is saved then.
  */
 export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = new Date(), clock = Date.now } = {}) {
   const start = new URL(config.start);
   const hosts = config.hosts ?? [start.host];
+  // The site is its hosts with the start address's scheme, so an https site is never fetched in the clear.
+  const scheme = start.protocol;
   const onSite = (url) => {
     try {
-      return hosts.includes(new URL(url).host);
+      const u = new URL(url);
+      return u.protocol === scheme && hosts.includes(u.host);
     } catch {
       return false;
+    }
+  };
+  const plainSite = (url) => {
+    try {
+      const u = new URL(url);
+      return scheme === 'https:' && u.protocol === 'http:' && hosts.includes(u.host);
+    } catch {
+      return false;
+    }
+  };
+  // On an https site, a link or sitemap entry written as http:// for the site itself is checked as https://.
+  const upgraded = new Set();
+  const upgrade = (url) => {
+    try {
+      const u = new URL(url);
+      if (!plainSite(u.href)) return u.href;
+      upgraded.add(u.href);
+      u.protocol = 'https:';
+      return u.href;
+    } catch {
+      return url;
     }
   };
   const timeoutMs = config.timeoutMs ?? 15_000;
@@ -458,9 +489,10 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     let m = method;
     let r = await send(url, m, readAny);
     if (m === 'HEAD' && r.status >= 400 && r.status !== 429) r = await send(url, (m = 'GET'), readAny);
-    if (noClearAnswer(r)) {
+    if (noClearAnswer(r) && clock() < deadline) {
       if (r.status === 429) delayMs = Math.min(Math.max(delayMs * 2, 1_000), MAX_DELAY_MS);
-      await sleep(Math.max(delayMs, 5_000, Math.min(r.retryAfter ?? 0, 60) * 1_000));
+      const wait = Math.max(delayMs, 5_000, Math.min(r.retryAfter ?? 0, 60) * 1_000);
+      await sleep(Math.min(wait, Math.max(0, deadline - clock())));
       r = await send(url, m, readAny);
     }
     return r;
@@ -488,10 +520,12 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     return robotsAllows(robots.rules, `${u.pathname}${u.search}`);
   };
 
-  // Follows up to MAX_HOPS redirects, never to another website or into a part robots.txt closes.
+  // Follows up to MAX_HOPS redirects, never to another website, into a part robots.txt closes, or to a
+  // link that does something. Stops when the run's time is up (timeUp: the address was not checked).
   async function follow(url, method, { obeyRobots = true, readAny = false } = {}) {
     let current = url;
     for (let hop = 0; ; hop++) {
+      if (hop > 0 && clock() > deadline) return { status: 0, error: 'time limit reached', timeUp: true, finalUrl: current };
       const r = await polite(current, method, readAny);
       if (!(r.status >= 300 && r.status < 400 && r.location)) return { ...r, finalUrl: current };
       let next;
@@ -504,7 +538,8 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
       }
       if (hop + 1 > MAX_HOPS) return { status: 0, error: `more than ${MAX_HOPS} redirects`, loop: true, finalUrl: next };
       if (!onSite(next)) return { ...r, finalUrl: next, offSite: true };
-      if (obeyRobots && (await allowed(next)) !== true) return { ...r, finalUrl: next, blocked: true };
+      if (looksLikeAction(next)) return { ...r, finalUrl: next, blocked: true, why: 'action' };
+      if (obeyRobots && (await allowed(next)) !== true) return { ...r, finalUrl: next, blocked: true, why: 'robots' };
       current = next;
     }
   }
@@ -513,11 +548,12 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   if (startRobots.unreachable) throw new CrawlError(`Could not read robots.txt (${startRobots.unreachable}). Nothing was checked or saved.`);
 
   // 1. The page list, from the sitemap (or a sitemap index). Only addresses on the site itself.
-  const queue = [...(config.sitemaps?.length ? config.sitemaps : startRobots.sitemaps.length ? startRobots.sitemaps : [new URL('/sitemap.xml', start).href])];
+  const queue = [...(config.sitemaps?.length ? config.sitemaps : startRobots.sitemaps.length ? startRobots.sitemaps : [new URL('/sitemap.xml', start).href])].map(upgrade);
   const sitemapsSeen = new Set();
   const listed = new Set();
   let offSite = 0;
   while (queue.length && sitemapsSeen.size < MAX_SITEMAPS) {
+    if (clock() > deadline) throw new CrawlError('The run reached its time limit while reading the sitemaps. Nothing was checked or saved.');
     const url = norm(queue.shift());
     if (sitemapsSeen.has(url)) continue;
     if (!onSite(url)) {
@@ -526,6 +562,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     }
     sitemapsSeen.add(url);
     const r = await follow(url, 'GET', { obeyRobots: false, readAny: true });
+    if (r.timeUp) throw new CrawlError('The run reached its time limit while reading the sitemaps. Nothing was checked or saved.');
     if (noClearAnswer(r)) throw new CrawlError(`Could not read the sitemap ${url} (${statusText(r)}). Nothing was checked or saved.`);
     checked.add(url);
     if (r.offSite) {
@@ -536,8 +573,8 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
       add('page', url, url, r.status === 200 ? 'not a sitemap' : statusText(r));
       continue;
     }
-    const { index, locs } = parseSitemap(r.body);
-    for (const loc of locs) {
+    const { index, locs: raw } = parseSitemap(r.body);
+    for (const loc of raw.map(upgrade)) {
       if (!onSite(loc)) offSite++;
       else if (index) queue.push(loc);
       else listed.add(norm(loc));
@@ -573,12 +610,20 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
   let rateLimited = 0;
   let skippedByRobots = closed;
   let outOfTime = 0;
+  let linksRequested = 0;
   let external = 0;
   let truncated = 0;
 
-  // 2. Every page in the sitemap.
-  for (const url of toCheck) {
+  // 2. Every page in the sitemap, starting at a different page each day, so a run that reaches its time
+  // limit does not always miss the same pages.
+  const offset = Math.floor(now.getTime() / 86_400_000) % toCheck.length;
+  for (const url of [...toCheck.slice(offset), ...toCheck.slice(0, offset)]) {
     if (verdict.get(url) !== true) {
+      unchecked.add(url);
+      continue;
+    }
+    if (looksLikeAction(url)) {
+      actions.add(url);
       unchecked.add(url);
       continue;
     }
@@ -588,8 +633,14 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
       pagesIncomplete = true;
       continue;
     }
-    requested++;
     const r = await follow(url, 'GET');
+    if (r.timeUp) {
+      outOfTime++;
+      unchecked.add(url);
+      pagesIncomplete = true;
+      continue;
+    }
+    requested++;
     if (r.status === 429) rateLimited++;
     else if (serverSide(r)) downish++;
     else if (r.status === 401 || r.status === 403) refused++;
@@ -601,14 +652,17 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     }
     checked.add(url);
     if (r.offSite || r.blocked) {
-      add('redirect', url, url, `goes to ${shortUrl(r.finalUrl, hosts)}${r.offSite ? ', another website' : ', closed by robots.txt'}`);
+      const why = r.offSite
+        ? (plainSite(r.finalUrl) ? 'not a secure (https) address' : 'another website')
+        : r.why === 'action' ? 'a link that does something, not followed' : 'closed by robots.txt';
+      add('redirect', url, url, `goes to ${shortUrl(r.finalUrl, hosts, scheme)}, ${why}`);
       continue;
     }
     if (failed(r)) {
       add('page', url, url, statusText(r));
       continue;
     }
-    if (r.finalUrl !== url) add('redirect', url, url, `goes to ${shortUrl(r.finalUrl, hosts)}`);
+    if (r.finalUrl !== url) add('redirect', url, url, `goes to ${shortUrl(r.finalUrl, hosts, scheme)}`);
     if (!/html/i.test(r.type)) continue;
     if (r.truncated) truncated++;
     const page = extract(r.body, r.finalUrl);
@@ -617,7 +671,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     if (page.h1Count !== 1) add('h1', url, url, page.h1Count ? `has ${page.h1Count}` : 'has none');
     for (const hit of bannedHits(`${page.title} ${page.description} ${page.text}`)) add('banned', url, `${url}|${hit.word}`, `“${hit.word}”: ${hit.excerpt}`);
     for (const d of staleOfferDates(page.text, today)) add('offer', url, `${url}|${d.date}`, d.excerpt);
-    for (const target of [...page.links, ...page.assets]) {
+    for (const target of [...page.links, ...page.assets].map(upgrade)) {
       if (!onSite(target)) {
         external++;
         continue;
@@ -633,7 +687,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
     }
   }
   if (requested >= 5 && downish / requested >= 0.5) {
-    throw new CrawlError(`${downish} of ${requested} pages gave no answer or a server error: the site looks down. The uptime watch reports outages. Nothing was saved.`, { siteDown: true });
+    throw new CrawlError(`${downish} of ${requested} pages gave no answer or a server error: the site, or a large part of it, looks down. Nothing was saved.`, { siteDown: true });
   }
   if (requested >= 5 && rateLimited / requested >= 0.5) {
     throw new CrawlError(`The site asked us to slow down (HTTP 429) on ${rateLimited} of ${requested} pages. Nothing was saved. Raise delayMs in site-health.json.`);
@@ -660,27 +714,39 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
       continue;
     }
     const r = await follow(target, 'HEAD');
+    if (r.timeUp) {
+      outOfTime++;
+      unchecked.add(target);
+      continue;
+    }
+    linksRequested++;
     if (r.status === 429) rateLimited++;
     if (noClearAnswer(r)) {
       unchecked.add(target);
-      if (r.status !== 429) add('broken', target, target, `${statusText(r)}, linked from ${shortUrl(linkedFrom.get(target)[0], hosts)}`, true);
+      if (r.status !== 429) add('broken', target, target, `${statusText(r)}, linked from ${shortUrl(linkedFrom.get(target)[0], hosts, scheme)}`, true);
       continue;
     }
     checked.add(target);
     if (r.offSite) external++;
     if (r.offSite || r.blocked || !failed(r)) continue;
     const from = linkedFrom.get(target);
-    add('broken', target, target, `${statusText(r)}, linked from ${shortUrl(from[0], hosts)}${from.length > 1 ? ` and ${from.length - 1} more` : ''}`);
+    add('broken', target, target, `${statusText(r)}, linked from ${shortUrl(from[0], hosts, scheme)}${from.length > 1 ? ` and ${from.length - 1} more` : ''}`);
   }
 
   if (rateLimited) notes.push(`${rateLimited} addresses not checked: the site asked us to slow down (HTTP 429).`);
   if (delayMs > startDelayMs) notes.push(`The pause between requests went up to ${delayMs / 1000} seconds (robots.txt or HTTP 429).`);
   if (outOfTime) notes.push(`${outOfTime} addresses not checked: the run reached its time limit.`);
+  if (upgraded.size) notes.push(`${upgraded.size} addresses on the site are written as http://; they were checked as https://.`);
   if (skippedByRobots) notes.push(`${skippedByRobots} addresses skipped because robots.txt asks for that, or could not be read.`);
   if (actions.size) notes.push(`${actions.size} links that can change something (log out, add to basket...) were not requested.`);
   if (truncated) notes.push(`${truncated} pages are bigger than ${MAX_BYTES / 1_000_000} MB; only the first ${MAX_BYTES / 1_000_000} MB of each was read.`);
   if (external) notes.push(`${external} links to other websites were not checked.`);
-  return { pages: requested, requests, problems, checked, unchecked, pagesIncomplete, complete: unchecked.size === 0, notes };
+  // More than a quarter left unchecked for lack of time means the check is not doing its job.
+  const asked = requested + linksRequested + outOfTime;
+  const short = outOfTime && (requested === 0 || outOfTime / asked > 0.25)
+    ? `${outOfTime} of ${asked} addresses were not checked: the run reached its ${config.maxMinutes ?? 20}-minute limit`
+    : null;
+  return { pages: requested, requests, problems, checked, unchecked, pagesIncomplete, complete: unchecked.size === 0, short, notes };
 }
 
 /**
@@ -690,6 +756,7 @@ export async function crawl(config, { fetchImpl = fetch, sleep = (ms) => new Pro
  * - A saved problem that is gone counts as fixed, unless its address was not checked this time
  *   (or, for a broken link, some pages were not checked, so the link may still be there): then it
  *   is kept as it was, so it cannot "come back" as new on a later run.
+ * - A run that left a large part unchecked for lack of time is reported once, when it starts.
  */
 export function decide(prev, result, now) {
   const had = prev?.problems ?? null;
@@ -709,7 +776,11 @@ export function decide(prev, result, now) {
     if (notLookedAt) next[key] = p;
     else if (!p.pending) fixed++;
   }
-  return { state: { version: 1, checkedAt: now, problems: next }, fresh, fixed, baseline: !had };
+  const short = result.short ?? null;
+  return {
+    state: { version: 1, checkedAt: now, problems: next, short: Boolean(short) },
+    fresh, fixed, baseline: !had, short, shortNew: Boolean(short) && !prev?.short,
+  };
 }
 
 const sortProblems = (list) => [...list].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind) || a.url.localeCompare(b.url));
@@ -723,27 +794,40 @@ export function counts(problems) {
   return ORDER.filter((k) => by[k]).map((k) => `${LABEL[k]}: ${by[k]}`).join('; ');
 }
 
-/** At most one message a run: a summary the first time, then only new problems. */
+/**
+ * At most two messages a run: a summary the first time, then only new problems; and a quiet note when
+ * the run starts reaching its time limit before checking most of the site.
+ */
 export function messages(decision, { pages, hosts }) {
+  const out = [];
   if (decision.baseline) {
     const all = Object.values(decision.state.problems).filter((p) => !p.pending);
-    return [{
+    out.push({
       title: 'Website check: first full check done',
       body: `${pages} pages checked. ` + (all.length ? `Found now: ${counts(all)}.` : 'No problems found.') +
         ' From now on you only hear about new problems. The full list is in the run log.',
       priority: 'low', tags: 'mag',
-    }];
+    });
+  } else if (decision.fresh.length) {
+    const list = sortProblems(decision.fresh);
+    const n = list.length;
+    out.push({
+      title: `Website check: ${n} new problem${n === 1 ? '' : 's'}`,
+      body: list.slice(0, 5).map((p) => line(p, hosts)).join('\n') +
+        (n > 5 ? `\n…and ${n - 5} more in the run log.` : '') +
+        (decision.fixed ? `\n${decision.fixed} fixed since the last check.` : ''),
+      priority: 'default', tags: 'warning',
+    });
   }
-  if (!decision.fresh.length) return [];
-  const list = sortProblems(decision.fresh);
-  const n = list.length;
-  return [{
-    title: `Website check: ${n} new problem${n === 1 ? '' : 's'}`,
-    body: list.slice(0, 5).map((p) => line(p, hosts)).join('\n') +
-      (n > 5 ? `\n…and ${n - 5} more in the run log.` : '') +
-      (decision.fixed ? `\n${decision.fixed} fixed since the last check.` : ''),
-    priority: 'default', tags: 'warning',
-  }];
+  if (decision.shortNew) {
+    out.push({
+      title: 'Website check ran out of time',
+      body: `${decision.short}. It starts at a different page each day, and pages it misses keep their last result. ` +
+        'If this keeps happening, the site may be slow, or the limits in site-health.json need raising.',
+      priority: 'low', tags: 'hourglass',
+    });
+  }
+  return out;
 }
 
 function loadState(file) {
@@ -772,17 +856,24 @@ export async function run({
     result = await crawl(config, { fetchImpl, sleep, now, clock });
   } catch (e) {
     log(`::error::${oneLine(e.message)}`);
-    // A daily check that cannot run would otherwise fail quietly every day. An outage is left to
-    // the uptime watch, which already alerts.
-    const ntfyTopic = e.siteDown ? '' : readTopic(topic, log);
+    // A daily check that cannot run would otherwise fail quietly every day. "Most pages fail" is said
+    // too: the uptime watch only sees the home page, which a cache can keep up while the rest is down.
+    const msg = e.siteDown
+      ? {
+        title: 'Website check: most pages not loading',
+        body: `${oneLine(e.message)}\nIf the uptime watch also says DOWN, it is the same problem. If not, the home page works but most other pages do not.`,
+        priority: 'default', tags: 'warning',
+      }
+      : {
+        title: 'Website check could not run',
+        body: `${oneLine(e.message)}\nIt runs again tomorrow. If this keeps happening, open the run log.`,
+        priority: 'low', tags: 'warning',
+      };
+    const ntfyTopic = readTopic(topic, log);
     if (ntfyTopic) {
       try {
-        await sendNtfy(ntfyTopic, {
-          title: 'Website check could not run',
-          body: `${oneLine(e.message)}\nIt runs again tomorrow. If this keeps happening, open the run log.`,
-          priority: 'low', tags: 'warning',
-        }, { fetchImpl, clickUrl, sleep });
-        log('Sent: Website check could not run');
+        await sendNtfy(ntfyTopic, msg, { fetchImpl, clickUrl, sleep });
+        log(`Sent: ${msg.title}`);
       } catch (err) {
         log(`::error::Could not send an alert either (${oneLine(err.message)}).`);
       }
@@ -816,4 +907,5 @@ export async function run({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await run();
+  if (process.exitCode) markHandled('website');
 }

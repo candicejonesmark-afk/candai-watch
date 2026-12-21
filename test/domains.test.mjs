@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import {
-  RECORD_TYPES, certStatus, confirmChanges, decide, inspectCertificate, lookup, makeResolver, messages, readRecords, run,
+  RECORD_TYPES, certStatus, confirmChanges, decide, inspectCertificate, lookup, makeResolver, messages, printable, readRecords, run,
 } from '../domains.mjs';
 
 const NOW = new Date('2027-01-05T08:00:00Z');
@@ -76,6 +76,10 @@ describe('DNS lookups', () => {
     assert.equal(value, 'v=spf1 ~all\\u000a::error::fake\\u000d\\u2028x');
     assert.doesNotMatch(value, /[\r\n\u2028]/);
   });
+  it('text that would be a GitHub command, or hide a change, is escaped', () => {
+    assert.equal(printable('v=spf1 ##[set-env name=X]y \u202Ex\u200By \u{E0041}'), 'v=spf1 ##\\u005bset-env name=X]y \\u202ex\\u200by \\u{e0041}');
+    assert.notEqual(printable('v=DMARC1; p=none'), printable('v=DMARC1;\u200B p=none'), 'an invisible change still shows');
+  });
   it('"no such name" and "no records" mean none; other errors are tried twice, then reported', async () => {
     const r = fakeResolver({ 'gone.example.test A': 'ENOTFOUND', 'slow.example.test A': 'ETIMEOUT' });
     assert.deepEqual(await lookup(r, 'gone.example.test', 'A'), { ok: true, values: [] });
@@ -125,6 +129,10 @@ describe('certificate status', () => {
     assert.equal(ten.status, 'expiring');
     assert.match(ten.detail, /^runs out in 10 days, Fri 15 Jan 2027$/);
     assert.equal(certStatus({ ...goodCert, validFrom: at(-60), validTo: at(30) }, NOW).status, 'ok');
+  });
+  it('a certificate that keeps not renewing moves on to a week left, then two days left', () => {
+    const left = (days) => certStatus({ ...goodCert, validFrom: at(days - 90), validTo: at(days) }, NOW).status;
+    assert.deepEqual([20, 13, 6.5, 1.5, -1].map(left), ['ok', 'expiring', 'expiring-7', 'expiring-2', 'expired']);
   });
   it('a short-lived certificate is judged by its own lifetime', () => {
     assert.equal(certStatus({ ...goodCert, validFrom: at(-3), validTo: at(3) }, NOW).status, 'ok');
@@ -280,7 +288,7 @@ describe('run', () => {
     assert.equal(web.posts.length, 2);
   });
 
-  it('a change only one DNS server reports is not an alert until both agree', async () => {
+  it('a change only one DNS server reports is not an alert until both agree; two days of that alert once as "stuck"', async () => {
     const stateFile = tmpState();
     const web = ntfy();
     await go({ stateFile, fetchImpl: web.fetchImpl });
@@ -291,9 +299,15 @@ describe('run', () => {
     assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).records['_dmarc.example.test TXT'], ['v=DMARC1; p=none; rua=mailto:rua@example.test']);
     const gone = { ...DNS_TABLE(), '_dmarc.example.test TXT': 'ENOTFOUND' };
     await go({ stateFile, resolver: fakeResolver(gone), confirmResolver: fakeResolver(DNS_TABLE()), fetchImpl: web.fetchImpl });
-    assert.equal(web.posts.length, 1, 'one server saying "no such name" is not enough either');
+    assert.equal(web.posts.length, 2, 'the second day it still cannot be checked');
+    assert.equal(web.posts[1].title, 'DNS check stuck: _dmarc.example.test TXT');
+    assert.match(web.posts[1].body, /_dmarc\.example\.test TXT: the two DNS servers disagree, checking again next run \(since Tue 5 Jan 2027\)/);
+    assert.equal(web.posts[1].priority, 'default');
+    await go({ stateFile, resolver: fakeResolver(gone), confirmResolver: fakeResolver(DNS_TABLE()), fetchImpl: web.fetchImpl });
+    assert.equal(web.posts.length, 2, '"stuck" is said once, not every day');
     await go({ stateFile, dns: gone, fetchImpl: web.fetchImpl });
-    assert.equal(web.posts[1].title, 'DNS changed: _dmarc.example.test TXT');
+    assert.equal(web.posts[2].title, 'DNS changed: _dmarc.example.test TXT');
+    assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).failing, {}, 'read normally again, so nothing is stuck');
   });
 
   it('stops looking things up when it runs out of time, and keeps the saved values', async () => {
@@ -305,6 +319,23 @@ describe('run', () => {
     assert.equal(await go({ stateFile, dns: DNS_TABLE(DMARC_QUARANTINE), config: { ...CONFIG, maxSeconds: 3 }, clock: () => (t += 1000), fetchImpl: web.fetchImpl, log: (l) => lines.push(l) }), 0);
     assert.ok(lines.some((l) => /not read \(time limit reached\)/.test(l)));
     assert.equal(web.posts.length, 0, 'the DMARC record was not reached in time, so no alert yet');
+  });
+
+  it('a certificate that keeps not renewing alerts at 14, 7 and 2 days left, then when it is renewed', async () => {
+    const stateFile = tmpState();
+    const web = ntfy();
+    const cert = (days) => ({ ...goodCert, validFrom: at(days - 90), validTo: at(days) });
+    for (const days of [20, 13, 12, 6, 5, 1, 89]) {
+      assert.equal(await go({ stateFile, fetchImpl: web.fetchImpl, inspect: inspect({ 'shop.example.test': cert(days) }) }), 0);
+    }
+    assert.deepEqual(web.posts.map((p) => `${p.title} [${p.priority}]`), [
+      'Domain check: starting point saved [low]',
+      'Certificate problem: shop.example.test [default]',
+      'Certificate problem: shop.example.test [high]',
+      'Certificate problem: shop.example.test [high]',
+      'Certificate OK again: shop.example.test [low]',
+    ]);
+    assert.match(web.posts[3].body, /shop\.example\.test: runs out in 1 day, Wed 6 Jan 2027\./);
   });
 
   it('a certificate with 10 days left alerts on the first run', async () => {

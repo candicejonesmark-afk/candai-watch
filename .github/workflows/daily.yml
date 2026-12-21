@@ -2,6 +2,7 @@
 #   website: site-health.mjs (automation 13): broken pages and links, search basics, banned words, old offers
 #   domains: domains.mjs (automation 39): certificates running out, DNS and email record changes
 # Each sends a phone alert (ntfy) only for something new. See README.md.
+# If a check stops without saying so itself (a crash or its time limit), failed.mjs sends a fixed message.
 name: daily
 on:
   schedule:
@@ -31,6 +32,8 @@ jobs:
           key: site-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: site-state-
       - name: Check the website
+        id: check
+        timeout-minutes: 25
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -41,6 +44,13 @@ jobs:
         with:
           path: .site-state
           key: site-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Say so if the check stopped without an alert
+        if: failure() && steps.check.outcome != 'success' && hashFiles('.alerted/website') == ''
+        timeout-minutes: 2
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node failed.mjs website
 
   domains:
     runs-on: ubuntu-24.04
@@ -59,6 +69,8 @@ jobs:
           key: domain-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: domain-state-
       - name: Check certificates and DNS
+        id: check
+        timeout-minutes: 6
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -69,3 +81,10 @@ jobs:
         with:
           path: .domain-state
           key: domain-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Say so if the check stopped without an alert
+        if: failure() && steps.check.outcome != 'success' && hashFiles('.alerted/domains') == ''
+        timeout-minutes: 2
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node failed.mjs domains

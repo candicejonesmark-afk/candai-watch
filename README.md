@@ -14,6 +14,7 @@ Each sends a phone alert through [ntfy](https://ntfy.sh) **only when something c
 | Site | Checked address | "Up" means |
 |---|---|---|
 | candai.co.uk | https://candai.co.uk/ | answers with a 2xx page (after redirects) |
+| www.candai.co.uk | https://www.candai.co.uk/ | same |
 | CRM | https://crm.candai.co.uk/ | same |
 | Agent OS | https://agent.candai.co.uk/healthz | answers `{"ok": true}` |
 | nrg.candai.co.uk | https://nrg.candai.co.uk/ | answers with a 2xx page |
@@ -48,27 +49,37 @@ not answer, or answers with a server error, is only reported if it happens two d
 
 It is slow on purpose: one request at a time, half a second apart (longer if robots.txt asks or the
 site says it is busy), and it skips anything robots.txt asks it to skip. It never follows a redirect
-to another website or into a part robots.txt closes, and it never opens links that do something,
-such as log in, log out or add to basket. Settings are in [`site-health.json`](site-health.json).
+to another website or into a part robots.txt closes, it never opens links that do something,
+such as log in, log out or add to basket, and it only uses https (a link written as http:// is
+checked as https://). Settings are in [`site-health.json`](site-health.json).
 
-If the check **cannot run** (for example robots.txt cannot be read, or most pages are refused),
-you get one low-priority message: "Website check could not run". If the whole site looks down,
-it stays quiet, because the uptime watch already tells you.
+Other messages it can send:
+
+- **Website check: most pages not loading**: most pages gave no answer or a server error. The uptime
+  watch only checks the home page, which can keep working while the rest of the site is broken.
+- **Website check could not run** (low priority): for example robots.txt could not be read, or most
+  pages were refused.
+- **Website check ran out of time** (low priority): it reached its 20-minute limit with more than a
+  quarter of the site unchecked. It starts at a different page each day, so the same pages are not
+  always missed. Sent once when it starts happening, not every day.
+- **Website check stopped** (low priority): it crashed or hit the workflow's time limit.
 
 ## Domain check (daily)
 
 - **Certificates** for candai.co.uk, www, crm, agent, nrg and os: alerts when one has fewer than
-  14 days left, has run out, or does not match its address, and again when it is fixed.
-  Certificates normally renew by themselves about a month before they run out, so 14 days left
-  means renewal is not working.
+  14 days left, again at 7 and at 2 days left, when it has run out or does not match its address,
+  and again when it is fixed. Certificates normally renew by themselves about a month before they
+  run out, so 14 days left means renewal is not working.
 - **DNS and email records**: addresses, mail servers, name servers, SPF, DKIM and DMARC. The first run
   saves them and sends one low-priority message: "Domain check: starting point saved". After that,
   any change alerts, with the old and new value. **If you made the change, ignore it. If you didn't,
   check the DNS for candai.co.uk in IONOS straight away.**
 
 A change only counts when a second DNS server gives the same new answer. A record that cannot be
-looked up keeps its saved value, so a lookup failure never looks like a change. If every lookup
-fails, you get one low-priority message: "Domain check could not run".
+looked up keeps its saved value, so a lookup failure never looks like a change. If a record cannot
+be checked two days running (the servers disagree, or do not answer), you get **DNS check stuck**
+once, because a change could be hiding there. If every lookup fails, you get one low-priority
+message: "Domain check could not run". If the check crashes, you get "Domain check stopped".
 Settings are in [`domains.json`](domains.json).
 
 ## Setup (one time)
@@ -97,6 +108,10 @@ it by pull request.
   time, sends alerts for what is new, then saves the new state.
 - The state is carried between runs in the Actions cache.
 - If an alert cannot be sent, the run turns red and keeps the old state, so the next run tries again.
+- If a daily check stops without sending its own message (a crash or its time limit),
+  [`failed.mjs`](failed.mjs) sends a fixed one, so a daily check cannot fail quietly.
+- Text from web pages and DNS is cleaned before it reaches the run log or your phone, so it can
+  never act as a GitHub command, and web addresses in alerts are not clickable.
 - The `keepalive` job in `watch.yml` switches both schedules back on every Monday. GitHub turns
   schedules off in public repos after 60 days with no activity.
 - Every action is pinned to a full commit. The token can only read the repo; only `keepalive`

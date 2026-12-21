@@ -130,6 +130,26 @@ describe('reading pages', () => {
     const p = extract(`<a href="/huge" data-x="${'x'.repeat(5_000)}">Huge</a> <a href="/small">Small</a>`, 'https://x.test/');
     assert.deepEqual(p.links, ['https://x.test/small']);
   });
+  it('text that would be a GitHub command, or hide itself, never reaches the log as such', async () => {
+    const web = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/')),
+      [`${SITE}/`]: page('Home', { body: '<p>Our only ##[set-env name=X]y offer, \u202Ereversed\u200B text ##\u200B[error]z</p>' }),
+    });
+    const lines = [];
+    await run({ config: CONFIG, topic: '', stateFile: join(mkdtempSync(join(tmpdir(), 'site-')), 's.json'), now: NOW, fetchImpl: web.fetchImpl, sleep: async () => {}, log: (l) => lines.push(l) });
+    const out = lines.join('\n');
+    assert.match(out, /Banned word: \/ \(“only”/);
+    assert.doesNotMatch(out, /##\[|[\u202E\u200B]/);
+  });
+  it('excerpts sent to the phone have no clickable web addresses', () => {
+    const [hit] = bannedHits('Visit https://evil.example/login for the only deal');
+    assert.match(hit.excerpt, /https\[:\]\/\/evil\.example\/login/);
+  });
+  it('a page full of old dates gives at most 3 offer problems', () => {
+    const text = Array.from({ length: 50 }, (_, i) => `Offer ends ${1 + (i % 28)} March 2026.`).join(' ');
+    assert.equal(staleOfferDates(text, '2027-01-05').length, 3);
+  });
   it('follows <base href> for relative links', () => {
     assert.deepEqual(extract('<base href="https://x.test/en/"><a href="contact">C</a>', 'https://x.test/page').links, ['https://x.test/en/contact']);
   });
@@ -207,14 +227,78 @@ describe('crawl', () => {
     assert.ok(r.notes.some((n) => /checked the first 2 \(page cap\)/.test(n)));
   });
 
-  it('stops checking when it runs out of time, and says the run was not complete', async () => {
+  // Six plain pages. Every page request takes 61 seconds; robots.txt and the sitemap take none.
+  const slowSite = () => {
+    const paths = ['/p1/', '/p2/', '/p3/', '/p4/', '/p5/', '/p6/'];
+    const web = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset(...paths)),
+      ...Object.fromEntries(paths.map((p) => [`${SITE}${p}`, page(p)])),
+    });
     let t = 0;
-    const clock = () => (t += 60_000) - 60_000; // one minute passes on every look at the clock
-    const web = fakeSite(ROUTES);
-    const r = await crawl({ ...CONFIG, maxMinutes: 2 }, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW, clock });
+    const fetchImpl = async (url, init) => {
+      if (!/robots\.txt|\.xml$/.test(String(url))) t += 61_000;
+      return web.fetchImpl(url, init);
+    };
+    return { web, fetchImpl, clock: () => t };
+  };
+
+  it('stops checking when it runs out of time, and says how much was left', async () => {
+    const s = slowSite();
+    const r = await crawl({ ...CONFIG, maxMinutes: 2 }, { fetchImpl: s.fetchImpl, sleep: recorder().sleep, now: NOW, clock: s.clock });
     assert.equal(r.pages, 2);
     assert.equal(r.complete, false);
     assert.ok(r.notes.some((n) => /time limit/.test(n)));
+    assert.equal(r.short, '4 of 6 addresses were not checked: the run reached its 2-minute limit');
+  });
+
+  it('starts at a different page each day, so the same pages are not always missed', async () => {
+    const day1 = slowSite();
+    await crawl({ ...CONFIG, maxMinutes: 1 }, { fetchImpl: day1.fetchImpl, sleep: recorder().sleep, now: NOW, clock: day1.clock });
+    const day2 = slowSite();
+    await crawl({ ...CONFIG, maxMinutes: 1 }, { fetchImpl: day2.fetchImpl, sleep: recorder().sleep, now: new Date(T1), clock: day2.clock });
+    const firstPage = (web) => web.calls.find((c) => /\/p\d\/$/.test(c));
+    assert.notEqual(firstPage(day1.web), firstPage(day2.web));
+  });
+
+  it('the time limit also covers the sitemaps and redirects', async () => {
+    let t = 0;
+    const web = fakeSite({ ...ROUTES, [`${SITE}/pages.xml`]: () => { t += 5 * 60_000; return xml(urlset('/')); } });
+    await assert.rejects(
+      crawl({ ...CONFIG, maxMinutes: 2 }, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW, clock: () => t }),
+      /time limit while reading the sitemaps/,
+    );
+    let v = 0;
+    const movedSitemap = fakeSite({
+      [`${SITE}/robots.txt`]: text(`User-agent: *\nDisallow:\nSitemap: ${SITE}/old-sitemap.xml`),
+      [`${SITE}/old-sitemap.xml`]: () => { v += 3 * 60_000; return redirect('/sitemap.xml'); },
+      [`${SITE}/sitemap.xml`]: xml(urlset('/')),
+    });
+    await assert.rejects(
+      crawl({ ...CONFIG, maxMinutes: 2 }, { fetchImpl: movedSitemap.fetchImpl, sleep: recorder().sleep, now: NOW, clock: () => v }),
+      /time limit while reading the sitemaps/,
+    );
+    let w = 0;
+    const slowLink = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/')),
+      [`${SITE}/`]: page('Home', { body: '<a href="/old-link">Old</a>' }),
+      [`HEAD ${SITE}/old-link`]: () => { w += 3 * 60_000; return redirect('/new-link'); },
+    });
+    const links = await crawl({ ...CONFIG, maxMinutes: 2 }, { fetchImpl: slowLink.fetchImpl, sleep: recorder().sleep, now: NOW, clock: () => w });
+    assert.equal(links.problems[`broken|${SITE}/old-link`], undefined, 'a link the time limit stopped is not broken');
+    assert.ok(links.unchecked.has(`${SITE}/old-link`));
+    let u = 0;
+    const hops = Object.fromEntries([0, 1, 2].map((i) => [`${SITE}/hop${i}`, () => { u += 2 * 60_000; return redirect(`/hop${i + 1}`); }]));
+    const slow = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/hop0')),
+      ...hops,
+    });
+    const r = await crawl({ ...CONFIG, maxMinutes: 3 }, { fetchImpl: slow.fetchImpl, sleep: recorder().sleep, now: NOW, clock: () => u });
+    assert.equal(slow.calls.filter((c) => c.includes('/hop')).length, 2, 'stopped following once the time was up');
+    assert.equal(r.problems[`page|${SITE}/hop0`], undefined, 'not checked is not a problem');
+    assert.ok(r.unchecked.has(`${SITE}/hop0`));
   });
 
   it('a page that keeps saying "slow down" is skipped, not reported', async () => {
@@ -243,6 +327,29 @@ describe('crawl', () => {
     assert.equal(r.complete, false);
   });
 
+  it('never waits or tries again past the time limit', async () => {
+    const oneSlowPage = (seconds, extra = {}) => {
+      let t = 0;
+      let n = 0;
+      const web = fakeSite({
+        [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+        [`${SITE}/sitemap.xml`]: xml(urlset('/a/')),
+        [`${SITE}/a/`]: () => { t += seconds * 1000; n++; return reply(503, '', { retryAfter: '60' }); },
+        ...extra,
+      });
+      return { web, clock: () => t, tries: () => n };
+    };
+    const late = oneSlowPage(61);
+    await crawl({ ...CONFIG, maxMinutes: 1 }, { fetchImpl: late.web.fetchImpl, sleep: recorder().sleep, now: NOW, clock: late.clock });
+    assert.equal(late.tries(), 1, 'no second try once the time is up');
+    const close = oneSlowPage(50);
+    const rec = recorder();
+    await crawl({ ...CONFIG, maxMinutes: 1 }, { fetchImpl: close.web.fetchImpl, sleep: rec.sleep, now: NOW, clock: close.clock });
+    assert.equal(close.tries(), 2);
+    assert.ok(rec.sleeps.includes(10_000), `waits only the 10 seconds left, not 60: ${rec.sleeps.join(', ')}`);
+    assert.ok(!rec.sleeps.some((ms) => ms > 10_000));
+  });
+
   it('throws, so nothing is saved, when the site looks down', async () => {
     const down = Object.fromEntries(['/a/', '/b/', '/c/', '/d/', '/e/', '/f/'].map((p) => [`${SITE}${p}`, reply(503, '')]));
     const web = fakeSite({
@@ -250,7 +357,7 @@ describe('crawl', () => {
       [`${SITE}/sitemap.xml`]: xml(urlset('/a/', '/b/', '/c/', '/d/', '/e/', '/f/')),
       ...down,
     });
-    await assert.rejects(crawl(CONFIG, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW }), /the site looks down/);
+    await assert.rejects(crawl(CONFIG, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW }), /the site, or a large part of it, looks down/);
   });
 
   it('throws when robots.txt or the sitemap cannot be read', async () => {
@@ -295,6 +402,31 @@ describe('staying on the site, politely', () => {
     assert.equal(r.problems[`redirect|${SITE}/two/`].detail, 'goes to https://elsewhere.example/landing, another website');
     assert.equal(r.problems[`broken|${SITE}/out`], undefined);
     assert.equal(r.problems[`broken|${SITE}/in`], undefined);
+  });
+
+  it('never fetches the site in the clear: http links to it are checked as https', async () => {
+    const web = fakeSite(base({
+      [`${SITE}/`]: page('Home', { body: '<a href="http://www.example.test/two/">Two</a> <img src="http://www.example.test/i.png">' }),
+      [`HEAD ${SITE}/i.png`]: reply(200, '', { type: 'image/png' }),
+      [`${SITE}/two/`]: redirect('http://www.example.test/plain/'),
+    }));
+    const r = await crawl(CONFIG, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.deepEqual(web.calls.filter((c) => c.includes('http://')), []);
+    assert.ok(web.calls.includes(`HEAD ${SITE}/i.png`));
+    assert.equal(r.problems[`redirect|${SITE}/two/`].detail, 'goes to http://www.example.test/plain/, not a secure (https) address');
+    assert.ok(r.notes.some((n) => /2 addresses on the site are written as http:\/\/; they were checked as https:\/\//.test(n)), r.notes.join('\n'));
+  });
+
+  it('never opens a link that does something, even from the sitemap or a redirect', async () => {
+    const web = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/', '/two/', '/wp-login.php?action=logout')),
+      [`${SITE}/`]: page('Home'),
+      [`${SITE}/two/`]: redirect('/account/logout/'),
+    });
+    const r = await crawl(CONFIG, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.deepEqual(web.calls.filter((c) => /logout/.test(c)), []);
+    assert.equal(r.problems[`redirect|${SITE}/two/`].detail, 'goes to /account/logout/, a link that does something, not followed');
   });
 
   it('stops after five redirects', async () => {
@@ -475,6 +607,21 @@ describe('decide and messages (what to report)', () => {
     assert.doesNotMatch(m0[0].body, /Page does not load/);
   });
 
+  it('a run that ran out of time is reported once, when it starts', () => {
+    const shortRun = (list) => ({ ...result(list), short: '4 of 6 addresses were not checked: the run reached its 20-minute limit' });
+    const d0 = decide({ problems: {} }, shortRun([]), T0);
+    const m0 = messages(d0, ctx);
+    assert.equal(m0.length, 1);
+    assert.equal(m0[0].title, 'Website check ran out of time');
+    assert.equal(m0[0].priority, 'low');
+    assert.match(m0[0].body, /^4 of 6 addresses were not checked/);
+    const d1 = decide(d0.state, shortRun([]), T1);
+    assert.deepEqual(messages(d1, ctx), [], 'not again the next day');
+    const d2 = decide(d1.state, result([]), T2);
+    assert.equal(d2.state.short, false);
+    assert.equal(messages(decide(d2.state, shortRun([]), T2), ctx).length, 1, 'again if it comes back later');
+  });
+
   it('a possible blip waits one run: it alerts only if it is still there', () => {
     const d0 = decide({ problems: {} }, result([P('page', '/a/', { detail: 'HTTP 503', transient: true })], { checked: [], unchecked: [`${SITE}/a/`] }), T0);
     assert.deepEqual(d0.fresh, []);
@@ -594,15 +741,20 @@ describe('run', () => {
     assert.ok(lines.some((l) => l.startsWith('::error::Could not read robots.txt')));
   });
 
-  it('when the site looks down it leaves the alert to the uptime watch', async () => {
+  it('when most pages fail it says so, because the uptime watch only sees the home page', async () => {
     const paths = ['/a/', '/b/', '/c/', '/d/', '/e/'];
     const web = fakeSite({
       [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
       [`${SITE}/sitemap.xml`]: xml(urlset(...paths)),
       ...Object.fromEntries(paths.map((p) => [`${SITE}${p}`, reply(502, '')])),
     });
-    assert.equal(await go(web, tmpState(), new Date(T1)), 1);
-    assert.equal(web.posts.length, 0);
+    const stateFile = tmpState();
+    assert.equal(await go(web, stateFile, new Date(T1)), 1);
+    assert.equal(web.posts.length, 1);
+    assert.equal(web.posts[0].title, 'Website check: most pages not loading');
+    assert.equal(web.posts[0].priority, 'default');
+    assert.match(web.posts[0].body, /5 of 5 pages gave no answer or a server error/);
+    assert.equal(existsSync(stateFile), false, 'nothing saved');
   });
 
   it('never prints the topic', async () => {
