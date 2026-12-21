@@ -5,8 +5,8 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  bannedHits, crawl, decide, extract, looksLikeAction, messages, parseRobots, parseSitemap, robotsAllows, robotsMatch, run,
-  staleOfferDates, ukDate, visibleText,
+  RULES, bannedHits, crawl, decide, extract, isEnglish, looksLikeAction, messages, parseRobots, parseSitemap, robotsAllows,
+  robotsMatch, run, scopeOf, staleOfferDates, ukDate, visibleText,
 } from '../site-health.mjs';
 
 const SITE = 'https://www.example.test';
@@ -762,6 +762,148 @@ describe('run', () => {
     await go(fakeSite(small()), tmpState(), new Date(T0), 'secret-topic-123', (l) => lines.push(l));
     assert.ok(lines.length > 0);
     assert.ok(!lines.join('\n').includes('secret-topic-123'));
+  });
+});
+
+describe('whole site, other languages and fresh starts', () => {
+  const tmpState = () => join(mkdtempSync(join(tmpdir(), 'site-')), 'state.json');
+  const lang = (code, body) => reply(200, `<!doctype html><html${code === null ? '' : ` lang="${code}"`}><head><title>T</title>` +
+    `<meta name="description" content="D"></head><body><h1>H</h1>${body}</body></html>`);
+
+  it('reads the language of a page from <html lang>', () => {
+    assert.equal(extract('<!doctype html><html lang="en-GB"><head><title>T</title></head></html>', `${SITE}/`).lang, 'en-gb');
+    assert.equal(extract('<html class="x" LANG=fr><title>T</title></html>', `${SITE}/`).lang, 'fr');
+    assert.equal(extract('<!-- <html lang="de"> --><html><title>T</title></html>', `${SITE}/`).lang, '');
+    for (const code of ['', 'en', 'en-gb', 'EN-US', 'en_GB']) assert.equal(isEnglish(code), true, code);
+    for (const code of ['fr', 'de-de', 'es', 'cy', 'eng']) assert.equal(isEnglish(code), false, code);
+  });
+
+  it('looks for the banned words on English pages only, and says how many pages it left out', async () => {
+    const web = fakeSite({
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/en/', '/plain/', '/fr/', '/de/')),
+      [`${SITE}/en/`]: lang('en-GB', '<p>A unique offer.</p>'),
+      [`${SITE}/plain/`]: lang(null, '<p>The only way.</p>'),
+      [`${SITE}/fr/`]: lang('fr', '<p>Unique niveau, garanti.</p>'),
+      [`${SITE}/de/`]: lang('de', '<p>First-Person-Perspektive.</p>'),
+    });
+    const r = await crawl(CONFIG, { fetchImpl: web.fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.deepEqual(Object.keys(r.problems).sort(), [`banned|${SITE}/en/|unique`, `banned|${SITE}/plain/|only`]);
+    assert.ok(r.notes.includes('2 pages are not in English (their <html lang>), so the banned words, which are English, were not looked for there.'));
+  });
+
+  it('says when a cap leaves part of the site out, and not otherwise', async () => {
+    const full = await crawl(CONFIG, { fetchImpl: fakeSite(ROUTES).fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.equal(full.capped, null);
+    const pages = await crawl({ ...CONFIG, maxPages: 2 }, { fetchImpl: fakeSite(ROUTES).fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.equal(pages.capped, 'The sitemap lists 6 pages and the page cap (maxPages) is 2');
+    const links = await crawl({ ...CONFIG, maxLinks: 1 }, { fetchImpl: fakeSite(ROUTES).fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.match(links.capped, /^\d+ other addresses on the site are linked and the link cap \(maxLinks\) is 1$/);
+    const both = await crawl({ ...CONFIG, maxPages: 2, maxLinks: 0 }, { fetchImpl: fakeSite(ROUTES).fetchImpl, sleep: recorder().sleep, now: NOW });
+    assert.match(both.capped, /^The sitemap lists 6 pages .*; \d+ other addresses .* is 0$/);
+  });
+
+  it('the scope is the checks and the part of the site, not the pace', () => {
+    const base = scopeOf(CONFIG);
+    assert.equal(scopeOf({ ...CONFIG, hosts: ['EXAMPLE.test', 'www.example.test'] }), base, 'host order and case do not matter');
+    assert.equal(scopeOf({ ...CONFIG, delayMs: 2000, timeoutMs: 5000, maxMinutes: 10 }), base);
+    for (const change of [{ maxPages: 51 }, { maxLinks: 49 }, { start: `${SITE}/home/` }, { hosts: ['www.example.test'] }]) {
+      assert.notEqual(scopeOf({ ...CONFIG, ...change }), base, JSON.stringify(change));
+    }
+    assert.equal(JSON.parse(base).rules, RULES);
+    assert.equal(scopeOf({ start: `${SITE}/` }), scopeOf({ start: `${SITE}/`, hosts: ['www.example.test'], maxPages: 400, maxLinks: 600 }), 'defaults');
+  });
+
+  const P = (kind, path, extra = {}) => ({ kind, url: `${SITE}${path}`, detail: '', transient: false, ...extra });
+  const result = (list, extra = {}) => ({
+    problems: Object.fromEntries(list.map((p) => [`${p.kind}|${p.url}`, p])),
+    checked: new Set([`${SITE}/a/`, `${SITE}/b/`, `${SITE}/c/`]), unchecked: new Set(), pagesIncomplete: false, ...extra,
+  });
+  const ctx = { pages: 3, hosts: ['www.example.test'] };
+
+  it('after the scope changes, one quiet summary instead of "new problem" alerts', () => {
+    const d0 = decide(null, result([P('title', '/a/')]), T0, { scope: 'one' });
+    assert.equal(d0.state.scope, 'one');
+    assert.equal(d0.rescope, false, 'a first run is a first run, not a fresh start');
+    const d1 = decide(d0.state, result([P('title', '/a/'), P('banned', '/b/'), P('h1', '/c/')]), T1, { scope: 'two' });
+    assert.equal(d1.rescope, true);
+    assert.equal(d1.baseline, false);
+    assert.deepEqual(d1.fresh, []);
+    const [m] = messages(d1, ctx);
+    assert.equal(messages(d1, ctx).length, 1);
+    assert.equal(m.title, 'Website check: new starting point');
+    assert.equal(m.priority, 'low');
+    assert.equal(m.body, 'The check itself changed, so this run is its new starting point. 3 pages checked. ' +
+      'Found now: No page title: 1; Needs one main heading (h1): 1; Banned word: 1. From now on you only hear about new problems. The full list is in the run log.');
+    assert.equal(d1.state.problems[`title|${SITE}/a/`].since, T0, 'an old problem keeps its date');
+    assert.equal(d1.state.scope, 'two');
+    const d2 = decide(d1.state, result([P('title', '/a/'), P('banned', '/b/'), P('h1', '/c/'), P('description', '/c/')]), T2, { scope: 'two' });
+    assert.equal(d2.rescope, false);
+    assert.deepEqual(d2.fresh.map((p) => p.kind), ['description'], 'then new problems alert again');
+  });
+
+  it('a state saved before scopes existed starts afresh once; without a scope nothing changes', () => {
+    const old = { version: 1, checkedAt: T0, problems: { [`title|${SITE}/a/`]: { kind: 'title', url: `${SITE}/a/`, detail: '', since: T0 } }, short: false };
+    const d = decide(old, result([P('title', '/a/'), P('h1', '/b/')]), T1, { scope: scopeOf(CONFIG) });
+    assert.equal(d.rescope, true);
+    assert.deepEqual(d.fresh, []);
+    assert.equal(decide(old, result([P('title', '/a/'), P('h1', '/b/')]), T1).rescope, false);
+    assert.equal(decide({ ...old, scope: 'one' }, result([P('title', '/a/')]), T1).rescope, true, 'a scope that went missing counts as a change');
+  });
+
+  it('a possible blip seen first in a fresh start still waits a run, then alerts', () => {
+    const blip = P('page', '/b/', { detail: 'HTTP 503', transient: true });
+    const d0 = decide({ problems: {}, scope: 'one' }, result([blip], { unchecked: new Set([`${SITE}/b/`]) }), T0, { scope: 'two' });
+    assert.equal(d0.state.problems[`page|${SITE}/b/`].pending, true);
+    assert.doesNotMatch(messages(d0, ctx)[0].body, /Page does not load/);
+    const d1 = decide(d0.state, result([blip], { unchecked: new Set([`${SITE}/b/`]) }), T1, { scope: 'two' });
+    assert.equal(d1.fresh.length, 1);
+  });
+
+  it('a cap that leaves part of the site out is said once, and again if it comes back', () => {
+    const capped = (list) => result(list, { capped: 'The sitemap lists 1200 pages and the page cap (maxPages) is 1000' });
+    const d0 = decide({ problems: {} }, capped([]), T0);
+    const m0 = messages(d0, ctx);
+    assert.equal(m0.length, 1);
+    assert.equal(m0[0].title, 'Website check skips part of the site');
+    assert.equal(m0[0].priority, 'low');
+    assert.equal(m0[0].body, 'The sitemap lists 1200 pages and the page cap (maxPages) is 1000, so the rest is never checked. ' +
+      'To check everything, raise the cap in site-health.json by pull request. Sent once, not every day.');
+    const d1 = decide(d0.state, capped([]), T1);
+    assert.deepEqual(messages(d1, ctx), []);
+    const d2 = decide(d1.state, result([]), T2);
+    assert.equal(d2.state.capped, false);
+    assert.equal(messages(decide(d2.state, capped([]), T2), ctx).length, 1);
+  });
+
+  it('a first run that is also short and capped sends three quiet messages', () => {
+    const r = result([P('title', '/a/')], { short: '4 of 6 addresses were not checked: the run reached its 20-minute limit', capped: 'The sitemap lists 9 pages and the page cap (maxPages) is 3' });
+    const titles = messages(decide(null, r, T0), ctx).map((m) => m.title);
+    assert.deepEqual(titles, ['Website check: first full check done', 'Website check ran out of time', 'Website check skips part of the site']);
+  });
+
+  it('run: raising the page cap starts afresh quietly, instead of alerting about the pages it adds', async () => {
+    const stateFile = tmpState();
+    const routes = {
+      [`${SITE}/robots.txt`]: text('User-agent: *\nDisallow:'),
+      [`${SITE}/sitemap.xml`]: xml(urlset('/', '/a/', '/b/')),
+      [`${SITE}/`]: page('Home'),
+      [`${SITE}/a/`]: page('A'),
+      [`${SITE}/b/`]: page('B', { body: '<p>Our only plan.</p>' }),
+    };
+    const go = (config, now) => {
+      const web = fakeSite(routes);
+      return run({ config, topic: 'test-topic', stateFile, now, fetchImpl: web.fetchImpl, sleep: async () => {}, log: () => {} }).then((code) => ({ code, web }));
+    };
+    const first = await go({ ...CONFIG, maxPages: 2 }, new Date(T0));
+    assert.equal(first.code, 0);
+    assert.deepEqual(first.web.posts.map((m) => m.title), ['Website check: first full check done', 'Website check skips part of the site']);
+    const raised = await go({ ...CONFIG, maxPages: 3 }, new Date(T1));
+    assert.deepEqual(raised.web.posts.map((m) => m.title), ['Website check: new starting point']);
+    assert.match(raised.web.posts[0].body, /Found now: Banned word: 1\./);
+    const same = await go({ ...CONFIG, maxPages: 3 }, new Date(T2));
+    assert.deepEqual(same.web.posts, []);
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).scope, scopeOf({ ...CONFIG, maxPages: 3 }));
   });
 });
 
