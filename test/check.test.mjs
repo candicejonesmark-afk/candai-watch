@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decide, describeError, duration, fitBody, markHandled, messages, ntfyTitle, oneLine, probe, probeOnce, readTopic, run, sendNtfy } from '../check.mjs';
+import { decide, describeError, duration, expectEvery, fitBody, markHandled, messages, ntfyTitle, oneLine, probe, probeOnce, readTopic, run, sendNtfy, timerCheck } from '../check.mjs';
 
 const T0 = '2026-12-21T10:00:00.000Z';
 const T1 = '2026-12-21T10:15:00.000Z';
@@ -126,6 +126,134 @@ describe('decide (what to report)', () => {
   });
 });
 
+describe('weekly count of checks', () => {
+  const up = (s) => ({ ...s, up: true, detail: 'HTTP 200' });
+  const at = (start, minutes) => new Date(Date.parse(start) + minutes * 60_000).toISOString();
+
+  it('the first run starts the count and says no number yet', () => {
+    const d = decide({ sites: {} }, [up(A)], T0, { every: 15 });
+    assert.equal(d.heartbeat, true);
+    assert.equal(d.count, null);
+    assert.equal(d.state.countingSince, T0);
+    assert.equal(d.state.checks, 0);
+    assert.equal(d.state.checkedAt, T0);
+    const body = messages(d, T0).at(-1).body;
+    assert.doesNotMatch(body, /checks since/);
+    assert.doesNotMatch(body, /checked every 15 minutes/, 'no promise the timer may not keep');
+  });
+
+  it('the weekly message says how many checks really ran, and how many it should have been', () => {
+    let state = decide({ sites: {} }, [up(A)], T0, { every: 15 }).state;
+    for (let i = 1; i <= 30; i++) state = decide(state, [up(A)], at(T0, i * 300), { every: 15 }).state; // every 5 hours
+    assert.equal(state.checks, 30);
+    const d = decide(state, [up(A)], at(T0, 7 * 24 * 60), { every: 15 });
+    assert.equal(d.heartbeat, true);
+    assert.deepEqual(d.count, { checks: 31, since: T0, expected: 672, every: 15 });
+    const m = messages(d, at(T0, 7 * 24 * 60)).at(-1);
+    assert.equal(m.title, 'CANDAI watch: still watching');
+    assert.match(m.body, /^1 site\. 31 checks since Mon 21 Dec, 10:00 \(every 15 minutes would be 672\)\. All answering now\./);
+    assert.equal(d.state.checks, 0, 'the count starts again');
+    assert.equal(d.state.countingSince, at(T0, 7 * 24 * 60));
+    const late = decide(state, [up(A)], at(T0, 7 * 24 * 60 + 10), { every: 15 });
+    assert.equal(late.count.expected, 672, 'only whole 15-minute slots count');
+  });
+
+  it('without a timer setting it gives the count alone', () => {
+    let state = decide({ sites: {} }, [up(A)], T0).state;
+    state = decide(state, [up(A)], at(T0, 60)).state;
+    const d = decide(state, [up(A)], at(T0, 7 * 24 * 60));
+    assert.deepEqual(d.count, { checks: 2, since: T0, expected: null, every: null });
+    assert.match(messages(d, at(T0, 7 * 24 * 60)).at(-1).body, /2 checks since Mon 21 Dec, 10:00\. All/);
+  });
+
+  it('a broken or future count is started again, never shown', () => {
+    const later = at(T0, 7 * 24 * 60);
+    for (const bad of [{ countingSince: 'nope', checks: 4 }, { countingSince: '2030-01-01T00:00:00.000Z', checks: 4 }, { countingSince: T0, checks: -1 }, { countingSince: T0, checks: 2.5 }, { countingSince: T0 }]) {
+      const d = decide({ sites: {}, heartbeatAt: T0, ...bad }, [up(A)], later, { every: 15 });
+      assert.equal(d.count, null, JSON.stringify(bad));
+      assert.equal(d.state.countingSince, later);
+      assert.equal(d.state.checks, 0);
+    }
+  });
+
+  it('expectEveryMinutes must be a whole number of minutes from 1 to 1440', () => {
+    assert.equal(expectEvery(15), 15);
+    for (const bad of [0, -15, 1.5, '15', null, undefined, 1441, NaN]) assert.equal(expectEvery(bad), null, String(bad));
+    assert.equal(expectEvery(JSON.parse(readFileSync('sites.json', 'utf8')).expectEveryMinutes), 15, 'sites.json sets 15');
+  });
+});
+
+describe('timer stopped alert', () => {
+  const at = (minutes) => new Date(Date.parse(T0) + minutes * 60_000).toISOString();
+  /** Runs timerCheck over run times (minutes after T0); returns what each run decided. */
+  function runs(times, every = 15) {
+    let prev = {};
+    return times.map((t) => {
+      const r = timerCheck(prev, at(t), every);
+      prev = { checkedAt: at(t), timer: r.timer };
+      return r;
+    });
+  }
+  const flags = (rs) => rs.map((r) => (r.late ? 'L' : r.back ? 'B' : '.')).join('');
+
+  it('stays quiet when only GitHub\'s own timer runs the check (no outside timer yet)', () => {
+    assert.equal(flags(runs([0, 200, 500, 515, 900, 1300])), '......');
+  });
+  it('alerts once when a working timer stops, not again while it stays stopped', () => {
+    const rs = runs([0, 15, 30, 45, 60, 300, 600, 900]);
+    assert.equal(flags(rs), '.....L..');
+    assert.equal(rs[5].lastAt, at(60));
+  });
+  it('needs three on-time runs before it can alert', () => {
+    assert.equal(flags(runs([0, 15, 30, 300])), '....', 'two on-time runs are not enough');
+    assert.equal(flags(runs([0, 15, 30, 45, 300])), '....L');
+  });
+  it('a gap of up to 90 minutes is not an alert, even with a 15-minute timer', () => {
+    assert.equal(flags(runs([0, 15, 30, 45, 134])), '.....');
+    assert.equal(flags(runs([0, 15, 30, 45, 136])), '....L');
+  });
+  it('one missed or late start does not count as stopped, and does not reset the count', () => {
+    assert.equal(flags(runs([0, 15, 30, 45, 85, 300])), '.....L');
+  });
+  it('on time means at most twice the timer setting: 30 minutes counts, 40 does not', () => {
+    assert.equal(flags(runs([0, 30, 60, 90, 300])), '....L');
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 340, 380, 420])), '....L...', '40-minute gaps are not the timer back');
+  });
+  it('an alert already sent is not sent again, even if the saved state is odd', () => {
+    assert.equal(timerCheck({ checkedAt: at(0), timer: { streak: 5, lateSince: at(-100) } }, at(300), 15).late, false);
+  });
+  it('says "working again" after three on-time runs, not after two backup runs that came close together', () => {
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 310, 600])), '....L..', 'no "working again" from two close runs');
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 330, 345])), '....L..B');
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 330, 345, 360, 600])), '....L..B.L', 'and can alert again later');
+  });
+  it('a long timer setting gets a longer limit (4 times the setting)', () => {
+    assert.equal(flags(runs([0, 60, 120, 180, 410], 60)), '.....');
+    assert.equal(flags(runs([0, 60, 120, 180, 421], 60)), '....L');
+  });
+  it('does nothing without a timer setting, or with a missing or future last run', () => {
+    assert.equal(flags(runs([0, 15, 30, 45, 300], null)), '.....');
+    assert.equal(timerCheck({ checkedAt: 'nope', timer: { streak: 9 } }, at(500), 15).late, false);
+    const future = timerCheck({ checkedAt: at(900), timer: { streak: 2, lateSince: at(0) } }, at(500), 15);
+    assert.deepEqual([future.late, future.back, future.timer.streak], [false, false, 0], 'a run "in the future" is not an on-time run');
+  });
+  it('a broken saved timer state cannot make it alert', () => {
+    for (const timer of [{ streak: 'x' }, { streak: '9' }, { streak: 3.5 }, { streak: Infinity }, { streak: -4 }, { streak: 2.5 }, null, 'x']) {
+      assert.equal(timerCheck({ checkedAt: at(0), timer }, at(300), 15).late, false, JSON.stringify(timer));
+    }
+  });
+  it('the alert explains what it means and where to look; "working again" is low priority', () => {
+    const late = messages({ changes: [], heartbeat: false, state: { sites: {} }, timer: { late: true, lastAt: at(60), every: 15 } }, at(300));
+    assert.equal(late.length, 1);
+    assert.equal(late[0].title, 'Watch timer may have stopped');
+    assert.equal(late[0].priority, 'default');
+    assert.match(late[0].body, /last ran 4 h 0 min before this one \(Mon 21 Dec, 11:00\)\. It should run every 15 minutes\./);
+    assert.match(late[0].body, /Trigger Events/);
+    const back = messages({ changes: [], heartbeat: false, state: { sites: {} }, timer: { back: true, every: 15 } }, at(400));
+    assert.deepEqual(back.map((m) => [m.title, m.priority]), [['Watch timer working again', 'low']]);
+  });
+});
+
 describe('sending alerts', () => {
   it('a title is one line; a title that is not plain ASCII is sent in a form ntfy decodes', () => {
     assert.equal(ntfyTitle('DOWN: CRM'), 'DOWN: CRM');
@@ -229,6 +357,20 @@ describe('run', () => {
     assert.equal(existsSync(stateFile), false);
   });
 
+  it('reads the timer setting from the config file and alerts once when the timer stops', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'watch-'));
+    const configFile = join(dir, 'sites.json');
+    writeFileSync(configFile, JSON.stringify({ expectEveryMinutes: 15, sites: [A] }));
+    const stateFile = join(dir, 'state.json');
+    const web = fakeWeb({ [A.url]: () => res(200) });
+    const at = (minutes) => new Date(Date.parse(T0) + minutes * 60_000).toISOString();
+    for (const t of [0, 15, 30, 45, 300, 600]) {
+      assert.equal(await run({ configFile, topic: 'test-topic', stateFile, now: at(t), fetchImpl: web.fetchImpl, sleep: noSleep, log: () => {} }), 0);
+    }
+    assert.deepEqual(web.posts.map((p) => p.title), ['CANDAI watch: still watching', 'Watch timer may have stopped']);
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).checks, 5);
+  });
+
   it('never prints the topic', async () => {
     const lines = [];
     const web = fakeWeb({ [A.url]: () => res(500) });
@@ -297,6 +439,16 @@ describe('repo hygiene', () => {
       assert.ok(block.includes(`if: failure() && steps.check.outcome != 'success' && hashFiles('.alerted/${name}') == ''`), `${job}: last-resort condition`);
       assert.ok(block.includes(`run: node failed.mjs ${name}`), `${job}: last-resort step`);
     }
+  });
+
+  it('the outside timer starts a workflow that exists and can be started from outside', () => {
+    const worker = readFileSync('timer/worker.mjs', 'utf8');
+    const m = /https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)\/actions\/workflows\/([\w.-]+)\/dispatches/.exec(worker);
+    assert.ok(m, 'dispatch address');
+    assert.equal(m[1], 'candicejonesmark-afk/candai-watch');
+    assert.match(readFileSync(join('.github/workflows', m[2]), 'utf8'), /^  workflow_dispatch:\s*$/m, `${m[2]} must keep workflow_dispatch`);
+    assert.match(worker, /ref: 'main'/);
+    assert.doesNotMatch(worker, /console\.|github_pat_|ghp_/, 'no logging, no key in the file');
   });
 
   it('the test workflow, which runs for pull requests, gets no secrets', () => {
