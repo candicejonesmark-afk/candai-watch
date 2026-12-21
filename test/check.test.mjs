@@ -419,6 +419,13 @@ describe('repo hygiene', () => {
     assert.doesNotMatch(watch, /write-all/);
   });
 
+  it('the keepalive job does not run on the timer\'s plain manual starts, only when asked', () => {
+    const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
+    const cond = /\n  keepalive:[\s\S]*?\n    if: (.+)\n/.exec(watch)?.[1];
+    assert.equal(cond, "github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.keepalive)");
+    assert.match(watch, /      keepalive:\n        description: [^\n]+\n        type: boolean\n        default: false\n/);
+  });
+
   it('the keepalive job runs on the Monday schedule it names', () => {
     const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
     const crons = [...watch.matchAll(/- cron:\s*'([^']+)'/g)].map((m) => m[1]);

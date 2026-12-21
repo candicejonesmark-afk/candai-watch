@@ -1,11 +1,12 @@
 // CANDAI watch timer: a free Cloudflare Worker that starts the uptime check (watch.yml) every
-// 15 minutes. GitHub's own timer often runs it only a few times a day; it stays on as a backup.
-// Paste this whole file into the Worker's code editor in the Cloudflare dashboard.
-// Setup steps: README.md, "Outside timer".
+// 15 minutes (Cron Trigger "2,17,32,47 * * * *"). GitHub's own timer often runs it only a few
+// times a day; it stays on as a backup. Paste this whole file into the Worker's code editor in
+// the Cloudflare dashboard. Setup steps: README.md, "Outside timer".
 //
 // It needs one secret, GITHUB_TOKEN: a fine-grained GitHub key for the candai-watch repository
-// only, with "Actions: Read and write". With it, someone could stop the checks or delete their
-// history, but not read any secret or change code. This file never prints it.
+// only, with "Actions: Read and write". With it, someone could start, stop, re-run or delete this
+// repo's check runs, wipe their saved state or switch the checks off. They could not change code
+// or read the alert topic. This file never prints the key.
 
 const DISPATCH_URL = 'https://api.github.com/repos/candicejonesmark-afk/candai-watch/actions/workflows/watch.yml/dispatches';
 const TIMEOUT_MS = 15_000;

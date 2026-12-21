@@ -7,7 +7,13 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * *' # every 15 minutes, away from the busy top of the hour
     - cron: '17 8 * * 1'         # Mondays: also keep the schedule switched on (job "keepalive")
+  # Also started every 15 minutes by the outside timer (timer/worker.mjs), with no inputs.
   workflow_dispatch:
+    inputs:
+      keepalive:
+        description: Also switch both schedules back on (this happens every Monday anyway)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -47,7 +53,7 @@ jobs:
     # GitHub switches schedules off in a public repo after 60 days with no activity.
     # Switching the workflows on again once a week resets that clock (this one and daily.yml).
     # Only this job gets permission to do it; the check jobs can only read.
-    if: github.event.schedule == '17 8 * * 1' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.keepalive)
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
