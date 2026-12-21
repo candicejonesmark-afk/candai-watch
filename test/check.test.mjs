@@ -227,6 +227,10 @@ describe('timer stopped alert', () => {
     assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 330, 345])), '....L..B');
     assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 330, 345, 360, 600])), '....L..B.L', 'and can alert again later');
   });
+  it('"working again" needs on-time runs in a row: hour-long gaps in between start the count again', () => {
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 375, 390, 450, 465])), '....L.....');
+    assert.equal(flags(runs([0, 15, 30, 45, 300, 315, 375, 390, 405, 420])), '....L....B');
+  });
   it('a long timer setting gets a longer limit (4 times the setting)', () => {
     assert.equal(flags(runs([0, 60, 120, 180, 410], 60)), '.....');
     assert.equal(flags(runs([0, 60, 120, 180, 421], 60)), '....L');

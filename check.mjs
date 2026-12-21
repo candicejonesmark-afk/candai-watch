@@ -112,6 +112,10 @@ export function timerCheck(prev, now, every) {
       lateSince = now;
     }
     streak = 0;
+  } else if (lateSince) {
+    // While the timer counts as stopped, "working again" needs on-time runs in a row.
+    // (When it is fine, one late start does not undo the on-time runs before it.)
+    streak = 0;
   }
   return { timer: { streak, lateSince }, late, back, lastAt: prev.checkedAt, every };
 }
