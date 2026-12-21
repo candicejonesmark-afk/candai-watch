@@ -1,2 +1,4 @@
 .watch-state/
+.site-state/
+.domain-state/
 node_modules/

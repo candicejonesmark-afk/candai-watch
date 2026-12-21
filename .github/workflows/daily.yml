@@ -1,0 +1,71 @@
+# CANDAI daily checks, once a day:
+#   website: site-health.mjs (automation 13): broken pages and links, search basics, banned words, old offers
+#   domains: domains.mjs (automation 39): certificates running out, DNS and email record changes
+# Each sends a phone alert (ntfy) only for something new. See README.md.
+name: daily
+on:
+  schedule:
+    - cron: '47 7 * * *' # every day at 07:47 UTC (07:47 in winter, 08:47 in summer, UK time)
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+jobs:
+  website:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      - name: Load the last saved state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .site-state
+          key: site-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: site-state-
+      - name: Check the website
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node site-health.mjs
+      - name: Save the new state
+        if: success() && hashFiles('.site-state/state.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .site-state
+          key: site-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+  domains:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      - name: Load the last saved state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .domain-state
+          key: domain-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: domain-state-
+      - name: Check certificates and DNS
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node domains.mjs
+      - name: Save the new state
+        if: success() && hashFiles('.domain-state/state.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .domain-state
+          key: domain-state-${{ github.run_id }}-${{ github.run_attempt }}

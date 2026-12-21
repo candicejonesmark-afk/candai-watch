@@ -45,8 +45,8 @@ jobs:
 
   keepalive:
     # GitHub switches schedules off in a public repo after 60 days with no activity.
-    # Switching this workflow on again once a week resets that clock. Only this job gets
-    # permission to do it; the check job can only read.
+    # Switching the workflows on again once a week resets that clock (this one and daily.yml).
+    # Only this job gets permission to do it; the check jobs can only read.
     if: github.event.schedule == '17 8 * * 1' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -57,4 +57,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: gh api -X PUT "repos/$REPO/actions/workflows/watch.yml/enable"
+        run: |
+          gh api -X PUT "repos/$REPO/actions/workflows/watch.yml/enable"
+          gh api -X PUT "repos/$REPO/actions/workflows/daily.yml/enable"
