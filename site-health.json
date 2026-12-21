@@ -1,0 +1,10 @@
+{
+  "comment": "Settings for the daily website check (site-health.mjs). Pages come from the sitemap that robots.txt names, else /sitemap.xml. hosts: addresses that count as the site itself; links elsewhere are not checked. delayMs: pause before every request. maxMinutes: the run stops checking after this long. Change by pull request.",
+  "start": "https://www.candai.co.uk/",
+  "hosts": ["www.candai.co.uk", "candai.co.uk"],
+  "maxPages": 400,
+  "maxLinks": 600,
+  "delayMs": 500,
+  "timeoutMs": 15000,
+  "maxMinutes": 20
+}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decide, describeError, duration, fitBody, messages, ntfyTitle, probe, probeOnce, readTopic, run, sendNtfy } from '../check.mjs';
+import { decide, describeError, duration, fitBody, markHandled, messages, ntfyTitle, oneLine, probe, probeOnce, readTopic, run, sendNtfy } from '../check.mjs';
 
 const T0 = '2026-12-21T10:00:00.000Z';
 const T1 = '2026-12-21T10:15:00.000Z';
@@ -163,6 +163,14 @@ describe('sending alerts', () => {
     await assert.rejects(sendNtfy('t', { title: 'x', body: 'y' }, { fetchImpl: async () => { n++; throw reset(); }, sleep: noSleep }), /ntfy did not answer: connection reset/);
     assert.equal(n, 3);
   });
+  it('outside text cannot hold a GitHub command, even mid-line, or hide itself', () => {
+    assert.equal(oneLine('a\n::error::x ##[set-env name=A]b \u202Eevil\u200B ##\u200B[warning]c'), 'a ::error::x ## [set-env name=A]b evil ## [warning]c');
+  });
+  it('a check that already said why it failed leaves a marker for the workflow', () => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'alerted-')), '.alerted');
+    markHandled('website', dir);
+    assert.equal(readFileSync(join(dir, 'website'), 'utf8'), 'handled\n');
+  });
   it('errors never carry a line break into the log', () => {
     assert.equal(describeError(new Error('bad\n::error::fake')), 'bad ::error::fake');
   });
@@ -274,6 +282,21 @@ describe('repo hygiene', () => {
     const crons = [...watch.matchAll(/- cron:\s*'([^']+)'/g)].map((m) => m[1]);
     const named = /github\.event\.schedule == '([^']+)'/.exec(watch)?.[1];
     assert.ok(named && crons.includes(named), `keepalive names '${named}', schedules are ${crons.join(', ')}`);
+  });
+
+  it('each daily check has a time limit below its job\'s, and a last-resort alert only when it did not alert itself', () => {
+    const daily = readFileSync('.github/workflows/daily.yml', 'utf8');
+    for (const [job, script, name] of [['website', 'site-health.mjs', 'website'], ['domains', 'domains.mjs', 'domains']]) {
+      const block = daily.split(/\n  (?=[\w-]+:\n)/).find((b) => b.startsWith(`${job}:`));
+      assert.ok(block, `job ${job}`);
+      const jobLimit = Number(/^    timeout-minutes: (\d+)/m.exec(block)?.[1]);
+      const check = /- name: [^\n]+\n        id: check\n        timeout-minutes: (\d+)\n[\s\S]*?run: node (\S+)/.exec(block);
+      assert.ok(check, `${job}: the check step has id: check and its own timeout-minutes`);
+      assert.equal(check[2], script);
+      assert.ok(Number(check[1]) + 2 < jobLimit, `${job}: the check stops early enough for the last-resort step to run`);
+      assert.ok(block.includes(`if: failure() && steps.check.outcome != 'success' && hashFiles('.alerted/${name}') == ''`), `${job}: last-resort condition`);
+      assert.ok(block.includes(`run: node failed.mjs ${name}`), `${job}: last-resort step`);
+    }
   });
 
   it('the test workflow, which runs for pull requests, gets no secrets', () => {

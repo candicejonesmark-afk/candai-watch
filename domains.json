@@ -1,0 +1,26 @@
+{
+  "comment": "Settings for the daily domain check (domains.mjs). certificates: web addresses whose certificate is checked. warnDays: alert when fewer days are left. dns: records compared with the saved copy each day; for a name with a CNAME only the CNAME is compared. resolvers: public DNS servers used for the lookups. Change by pull request.",
+  "certificates": [
+    "candai.co.uk",
+    "www.candai.co.uk",
+    "crm.candai.co.uk",
+    "agent.candai.co.uk",
+    "nrg.candai.co.uk",
+    "os.candai.co.uk"
+  ],
+  "warnDays": 14,
+  "dns": [
+    { "name": "candai.co.uk", "types": ["A", "AAAA", "MX", "NS", "TXT", "CAA"] },
+    { "name": "www.candai.co.uk", "types": ["CNAME", "A", "AAAA"] },
+    { "name": "_dmarc.candai.co.uk", "types": ["TXT"] },
+    { "name": "s1-ionos._domainkey.candai.co.uk", "types": ["CNAME", "TXT"] },
+    { "name": "s2-ionos._domainkey.candai.co.uk", "types": ["CNAME", "TXT"] },
+    { "name": "brevo1._domainkey.candai.co.uk", "types": ["CNAME", "TXT"] },
+    { "name": "brevo2._domainkey.candai.co.uk", "types": ["CNAME", "TXT"] },
+    { "name": "crm.candai.co.uk", "types": ["CNAME", "A", "AAAA"] },
+    { "name": "agent.candai.co.uk", "types": ["CNAME", "A", "AAAA"] },
+    { "name": "nrg.candai.co.uk", "types": ["CNAME", "A", "AAAA"] },
+    { "name": "os.candai.co.uk", "types": ["CNAME", "A", "AAAA"] }
+  ],
+  "resolvers": ["1.1.1.1", "8.8.8.8"]
+}

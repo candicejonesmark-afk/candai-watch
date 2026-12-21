@@ -7,7 +7,7 @@
 // runs by the Actions cache. If an alert cannot be sent, the old state is kept and the run
 // fails, so the next run tries again.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const TIMEOUT_MS = 10_000;
@@ -18,8 +18,15 @@ const NTFY_TIMEOUT_MS = 15_000;
 const NTFY_MAX_BYTES = 3_500; // ntfy turns messages over 4,096 bytes into an attachment
 const UA = 'candai-watch/1 (outside uptime check for CANDAI sites)';
 
-/** Control characters become spaces, so outside text can never start a new line in the run log. */
-export const oneLine = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+/**
+ * Outside text made safe for the run log and the alerts. Control characters become spaces, so it can
+ * never start a new line (where "::" is a GitHub command). Invisible format characters (bidi, zero-width)
+ * go. "##[", an older GitHub command form that works anywhere in a line, is broken up.
+ */
+export const oneLine = (s) => String(s)
+  .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  .replace(/\p{Cf}/gu, '')
+  .replace(/##\[/g, '## [');
 
 /** Turns a fetch error into a short, plain reason. */
 export function describeError(e, timeoutMs = TIMEOUT_MS) {
@@ -191,6 +198,15 @@ export function readTopic(raw, log = console.log) {
   }
   if (topic.length < 20) log('::warning::NTFY_TOPIC is shorter than 20 characters, so it is easier to guess. A longer one is safer.');
   return topic;
+}
+
+/**
+ * Leaves a marker for the workflow: this check failed but has already said so (or tried to), so the
+ * workflow's last-resort alert (failed.mjs) stays quiet. A crash or the time limit leaves no marker.
+ */
+export function markHandled(name, dir = '.alerted') {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, name), 'handled\n');
 }
 
 export function loadState(file = STATE_FILE) {
