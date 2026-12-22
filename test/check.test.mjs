@@ -412,22 +412,139 @@ describe('repo hygiene', () => {
     for (const f of workflows) assert.match(readFileSync(join('.github/workflows', f), 'utf8'), /^permissions:/m, f);
   });
 
-  it('only the keepalive job can write anything, and only to Actions', () => {
+  // A job's lines, from "  name:" at two spaces up to the next one, without whole-line comments.
+  const jobOf = (text, name) => {
+    const block = text.split(/\n(?=  [\w-]+:\n)/).find((b) => b.startsWith(`  ${name}:\n`));
+    return block?.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n').trimEnd();
+  };
+  // The keys under "on:" (the events that start a workflow).
+  const triggersOf = (text) => {
+    const on = /^on:\n((?:(?: .*)?\n)*)/m.exec(text)?.[1] ?? '';
+    return [...on.matchAll(/^  ([\w-]+):/gm)].map((m) => m[1]);
+  };
+
+  it('only the keepalive and start-daily jobs can write anything, and only to Actions', () => {
     const writes = [];
     for (const f of workflows) {
-      for (const m of readFileSync(join('.github/workflows', f), 'utf8').matchAll(/^\s*([\w-]+):\s*write\s*$/gm)) writes.push(`${f} ${m[1]}`);
+      const text = readFileSync(join('.github/workflows', f), 'utf8');
+      for (const block of text.split(/\n(?=  [\w-]+:\n)/)) {
+        const job = /^  ([\w-]+):\n/.exec(block)?.[1] ?? '(top)';
+        for (const line of block.split('\n')) {
+          const code = line.replace(/^\s*#.*$/, '').replace(/\s#.*$/, '');
+          // Any way of writing it: quoted, with a comment, { ... }, write-all.
+          if (/write/i.test(code)) writes.push(`${f} ${job} ${code.trim()}`);
+        }
+      }
     }
-    assert.deepEqual(writes, ['watch.yml actions']);
-    const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
-    assert.ok(watch.indexOf('actions: write') > watch.indexOf('\n  keepalive:'), 'the write permission sits in the keepalive job');
-    assert.doesNotMatch(watch, /write-all/);
+    assert.deepEqual(writes.sort(), ['watch.yml keepalive actions: write', 'watch.yml start-daily actions: write']);
   });
 
-  it('the keepalive job does not run on the timer\'s plain manual starts, only when asked', () => {
+  it('only a start by GitHub\'s own timer or by hand (or the outside timer) runs the watch; the daily checks have no schedule', () => {
+    assert.deepEqual(triggersOf(readFileSync('.github/workflows/watch.yml', 'utf8')), ['schedule', 'workflow_dispatch']);
+    // No schedule: a second run on the same day would count as another day for "two days running".
+    assert.deepEqual(triggersOf(readFileSync('.github/workflows/daily.yml', 'utf8')), ['workflow_dispatch']);
+    assert.deepEqual(triggersOf(readFileSync('.github/workflows/test.yml', 'utf8')), ['push', 'pull_request']);
+  });
+
+  it('no workflow puts a ${{ }} expression inside a shell script; values come in through env', () => {
+    for (const f of workflows) {
+      const lines = readFileSync(join('.github/workflows', f), 'utf8').split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const m = /^(\s*)(?:- )?run:\s*(.*)$/.exec(lines[i]);
+        if (!m) continue;
+        const script = [m[2]];
+        if (/^[|>]/.test(m[2])) {
+          for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || lines[j].search(/\S/) > m[1].length); j++) script.push(lines[j]);
+        }
+        assert.doesNotMatch(script.join('\n'), /\$\{\{/, `${f}:${i + 1}`);
+      }
+    }
+  });
+
+  it('the start-daily job only asks GitHub to run daily.yml from main, and only when a start by the timer or by hand says it is time', () => {
     const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
-    const cond = /\n  keepalive:[\s\S]*?\n    if: (.+)\n/.exec(watch)?.[1];
-    assert.equal(cond, "github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.keepalive)");
-    assert.match(watch, /      keepalive:\n        description: [^\n]+\n        type: boolean\n        default: false\n/);
+    assert.equal(jobOf(watch, 'start-daily'), [
+      '  start-daily:',
+      '    needs: check',
+      "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.check.outputs.daily == 'true' }}",
+      '    runs-on: ubuntu-24.04',
+      '    timeout-minutes: 2',
+      '    permissions:',
+      '      actions: write',
+      '    steps:',
+      '      - name: Start the daily checks',
+      '        env:',
+      '          GH_TOKEN: ${{ github.token }}',
+      '          REPO: ${{ github.repository }}',
+      '        run: |',
+      '          if [ "$(gh api "repos/$REPO/actions/workflows/daily.yml" --jq .state)" = disabled_manually ]; then',
+      '            echo "The daily checks are paused (switched off by hand), so they are not started."',
+      '            exit 0',
+      '          fi',
+      '          gh api -X POST "repos/$REPO/actions/workflows/daily.yml/dispatches" -f ref=main ||',
+      '            { sleep 15; gh api -X POST "repos/$REPO/actions/workflows/daily.yml/dispatches" -f ref=main; }',
+    ].join('\n'));
+    assert.match(readFileSync('.github/workflows/daily.yml', 'utf8'), /^  workflow_dispatch:\s*$/m, 'daily.yml must keep workflow_dispatch');
+  });
+
+  it('the keepalive job only switches the two workflows on: Mondays (timer or GitHub\'s own schedule), or by hand', () => {
+    const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
+    assert.equal(jobOf(watch, 'keepalive'), [
+      '  keepalive:',
+      '    needs: check',
+      "    if: ${{ !cancelled() && (github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && needs.check.outputs.keepalive == 'true')) }}",
+      '    runs-on: ubuntu-24.04',
+      '    timeout-minutes: 2',
+      '    permissions:',
+      '      actions: write',
+      '    steps:',
+      '      - name: Keep the schedule switched on',
+      '        env:',
+      '          GH_TOKEN: ${{ github.token }}',
+      '          REPO: ${{ github.repository }}',
+      '        run: |',
+      '          gh api -X PUT "repos/$REPO/actions/workflows/watch.yml/enable"',
+      '          gh api -X PUT "repos/$REPO/actions/workflows/daily.yml/enable"',
+    ].join('\n'));
+  });
+
+  it('the check job asks extra-jobs.mjs first, without letting it stop the uptime check, and hands its answers on', () => {
+    const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
+    const check = jobOf(watch, 'check');
+    assert.ok(check, 'check job');
+    // Read only: the code, and this repo's workflow runs (to see when its own run was started).
+    assert.match(check, /^    permissions:\n      contents: read\n      actions: read( #[^\n]*)?\n    outputs:\n      daily: \$\{\{ steps\.extra\.outputs\.daily \}\}\n      keepalive: \$\{\{ steps\.extra\.outputs\.keepalive \}\}\n    steps:\n/m);
+    const steps = check.split(/\n(?=      - )/).slice(1);
+    assert.match(steps[0], /uses: actions\/checkout@/);
+    assert.match(steps[1], /uses: actions\/setup-node@/);
+    assert.equal(steps[2], [
+      '      - name: Which extra jobs to start',
+      '        id: extra',
+      '        continue-on-error: true',
+      '        env:',
+      '          START_DAILY: ${{ inputs.daily }}',
+      '          START_KEEPALIVE: ${{ inputs.keepalive }}',
+      '          GITHUB_TOKEN: ${{ github.token }}',
+      '        run: node extra-jobs.mjs',
+    ].join('\n'));
+    const uptime = steps.findIndex((s) => s.includes('run: node check.mjs'));
+    assert.ok(uptime > 2, 'the uptime check comes after it');
+    // The uptime check gets the alert topic and a link to its run, never the workflow token.
+    assert.equal(steps[uptime], [
+      '      - name: Check the sites',
+      '        env:',
+      '          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}',
+      '          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+      '        run: node check.mjs',
+    ].join('\n'));
+    // The token, however it is written, goes only to extra-jobs.mjs, start-daily and keepalive.
+    const tokenRefs = [...watch.matchAll(/github\s*\.\s*token|github\s*\[|secrets\s*\.\s*github_token|secrets\s*\[|tojson\s*\(\s*(?:secrets|github)\b/gi)];
+    assert.deepEqual(tokenRefs.map((m) => m[0]), ['github.token', 'github.token', 'github.token']);
+    assert.ok(!readFileSync('extra-jobs.mjs', 'utf8').includes('GITHUB_ENV'), 'extra-jobs.mjs passes nothing on to later steps but its two answers');
+    // The timer starts the watch with no inputs, so both boxes must be unticked unless someone ticks them.
+    for (const box of ['keepalive', 'daily']) {
+      assert.match(watch, new RegExp(`\\n      ${box}:\\n        description: [^\\n]+\\n        type: boolean\\n        default: false\\n`), box);
+    }
   });
 
   it('the keepalive job runs on the Monday schedule it names', () => {

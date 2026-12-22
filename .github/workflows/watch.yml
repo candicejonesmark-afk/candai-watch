@@ -2,6 +2,9 @@
 # and sends a phone alert (ntfy) only when a site goes down or comes back. See README.md.
 # GitHub can run scheduled jobs late, or skip them when busy. A "still watching" message
 # comes once a week; if it stops, the watch has stopped.
+# The outside timer's starts also run two extra jobs, because GitHub's own timer often runs late
+# or not at all: at 07:47 UTC "start-daily" starts the daily checks (daily.yml), and on Mondays at
+# 08:17 UTC "keepalive" switches both workflows on again. extra-jobs.mjs decides.
 name: watch
 on:
   schedule:
@@ -11,7 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       keepalive:
-        description: Also switch both schedules back on (this happens every Monday anyway)
+        description: Also switch both workflows back on (the timer does this every Monday)
+        type: boolean
+        default: false
+      daily:
+        description: Also start the daily website and domain checks now (the timer does this at 07:47 UTC)
         type: boolean
         default: false
 permissions:
@@ -24,6 +31,12 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # extra-jobs.mjs reads when GitHub received this run's start
+    outputs:
+      daily: ${{ steps.extra.outputs.daily }}
+      keepalive: ${{ steps.extra.outputs.keepalive }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -31,6 +44,15 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
+      - name: Which extra jobs to start
+        id: extra
+        # If this fails, the uptime check still runs.
+        continue-on-error: true
+        env:
+          START_DAILY: ${{ inputs.daily }}
+          START_KEEPALIVE: ${{ inputs.keepalive }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node extra-jobs.mjs
       - name: Load the last saved state
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -49,11 +71,38 @@ jobs:
           path: .watch-state
           key: watch-state-${{ github.run_id }}-${{ github.run_attempt }}
 
+  start-daily:
+    # Asks GitHub to run daily.yml from main: at the outside timer's 07:47 UTC start, or a start by
+    # hand with "daily" ticked. Also after a failed uptime check: the daily checks do not depend on it.
+    # Only this job and keepalive get a write permission (to Actions only); the check job can only read.
+    needs: check
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.check.outputs.daily == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Start the daily checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        # Paused by hand (Actions, Disable workflow): leave them off until the keepalive switches them on.
+        # Otherwise ask GitHub, and once more after 15 seconds if it refuses or does not answer.
+        run: |
+          if [ "$(gh api "repos/$REPO/actions/workflows/daily.yml" --jq .state)" = disabled_manually ]; then
+            echo "The daily checks are paused (switched off by hand), so they are not started."
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/workflows/daily.yml/dispatches" -f ref=main ||
+            { sleep 15; gh api -X POST "repos/$REPO/actions/workflows/daily.yml/dispatches" -f ref=main; }
+
   keepalive:
-    # GitHub switches schedules off in a public repo after 60 days with no activity.
-    # Switching the workflows on again once a week resets that clock (this one and daily.yml).
-    # Only this job gets permission to do it; the check jobs can only read.
-    if: github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.keepalive)
+    # GitHub switches schedules off in a public repo after 60 days with no activity, and a workflow
+    # switched off cannot be started by the timer either. Switching both workflows on once a week
+    # resets that clock: at the timer's Monday 08:17 UTC start, on GitHub's own Monday schedule, or
+    # by hand with "keepalive" ticked.
+    needs: check
+    if: ${{ !cancelled() && (github.event.schedule == '17 8 * * 1' || (github.event_name == 'workflow_dispatch' && needs.check.outputs.keepalive == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
