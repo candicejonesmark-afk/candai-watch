@@ -412,15 +412,50 @@ describe('repo hygiene', () => {
     for (const f of workflows) assert.match(readFileSync(join('.github/workflows', f), 'utf8'), /^permissions:/m, f);
   });
 
-  it('only the keepalive job can write anything, and only to Actions', () => {
+  it('only the keepalive and start-daily jobs can write anything, and only to Actions', () => {
     const writes = [];
     for (const f of workflows) {
-      for (const m of readFileSync(join('.github/workflows', f), 'utf8').matchAll(/^\s*([\w-]+):\s*write\s*$/gm)) writes.push(`${f} ${m[1]}`);
+      const text = readFileSync(join('.github/workflows', f), 'utf8');
+      assert.doesNotMatch(text, /write-all/, f);
+      // Each job's block: from "  name:" at two spaces to the next one.
+      for (const block of text.split(/\n(?=  [\w-]+:\n)/)) {
+        const job = /^  ([\w-]+):\n/.exec(block)?.[1] ?? '(top)';
+        for (const m of block.matchAll(/^\s*([\w-]+):\s*write\s*$/gm)) writes.push(`${f} ${job} ${m[1]}`);
+      }
     }
-    assert.deepEqual(writes, ['watch.yml actions']);
+    assert.deepEqual(writes.sort(), ['watch.yml keepalive actions', 'watch.yml start-daily actions']);
+  });
+
+  it('the start-daily job only asks GitHub to run daily.yml from main, and only when the check says it is time', () => {
     const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
-    assert.ok(watch.indexOf('actions: write') > watch.indexOf('\n  keepalive:'), 'the write permission sits in the keepalive job');
-    assert.doesNotMatch(watch, /write-all/);
+    const block = watch.split(/\n(?=  [\w-]+:\n)/).find((b) => b.startsWith('  start-daily:\n'));
+    assert.ok(block, 'start-daily job');
+    assert.match(block, /^    needs: check$/m);
+    assert.match(block, /^    if: \$\{\{ !cancelled\(\) && needs\.check\.outputs\.daily == 'true' \}\}$/m);
+    assert.match(block, /^    timeout-minutes: 2$/m);
+    // One step, no checkout, no other actions, no secrets: it runs nothing from the repo.
+    assert.equal([...block.matchAll(/^      - /gm)].length, 1);
+    assert.doesNotMatch(block, /uses:|secrets\./);
+    assert.match(block, /^            gh api -X POST "repos\/\$REPO\/actions\/workflows\/daily\.yml\/dispatches" -f ref=main$/m);
+    // Paused by hand: it says so and starts nothing; any other state still tries, so a problem shows as a failed run.
+    assert.match(block, /^          if \[ "\$\(gh api "repos\/\$REPO\/actions\/workflows\/daily\.yml" --jq \.state\)" = disabled_manually \]; then\n            echo "[^"$`\\]+"\n          else\n/m);
+    assert.equal([...block.matchAll(/gh api -X POST/g)].length, 1);
+    assert.match(readFileSync('.github/workflows/daily.yml', 'utf8'), /^  workflow_dispatch:\s*$/m, 'daily.yml must keep workflow_dispatch');
+  });
+
+  it('the check job asks daily-due.mjs, also after a failed uptime check, and hands its answer to start-daily', () => {
+    const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
+    const block = watch.split(/\n(?=  [\w-]+:\n)/).find((b) => b.startsWith('  check:\n'));
+    assert.ok(block, 'check job');
+    assert.match(block, /^    outputs:\n      daily: \$\{\{ steps\.daily\.outputs\.daily \}\}$/m);
+    const step = /\n      - name: [^\n]+\n        id: daily\n([\s\S]*?)(?=\n      - |$)/.exec(block)?.[1];
+    assert.ok(step, 'a step with id: daily');
+    assert.match(step, /^        if: \$\{\{ !cancelled\(\) \}\}$/m);
+    assert.match(step, /^          START_DAILY: \$\{\{ inputs\.daily \}\}$/m);
+    assert.match(step, /^        run: node daily-due\.mjs$/m);
+    assert.ok(block.indexOf('id: daily') > block.indexOf('run: node check.mjs'), 'after the uptime check');
+    // The timer starts the watch with no inputs, so "daily" must be unticked unless someone ticks it.
+    assert.match(watch, /      daily:\n        description: [^\n]+\n        type: boolean\n        default: false\n/);
   });
 
   it('the keepalive job does not run on the timer\'s plain manual starts, only when asked', () => {

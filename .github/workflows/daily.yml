@@ -3,6 +3,9 @@
 #   domains: domains.mjs (automation 39): certificates running out, DNS and email record changes
 # Each sends a phone alert (ntfy) only for something new. See README.md.
 # If a check stops without saying so itself (a crash or its time limit), failed.mjs sends a fixed message.
+# Started every day at 07:47 UTC by the uptime watch (job "start-daily" in watch.yml, at the outside
+# timer's 07:47 start), because GitHub's own timer below often runs late or not at all. It stays on
+# as a backup. If both start it, the second run waits for the first and only reports what is new since then.
 name: daily
 on:
   schedule:

@@ -6,8 +6,8 @@ Each sends a phone alert through [ntfy](https://ntfy.sh) **only when something c
 | Check | How often | What it alerts on |
 |---|---|---|
 | Uptime ([`check.mjs`](check.mjs)) | every 15 minutes, started by the [outside timer](#outside-timer-one-time) | a site goes down or comes back |
-| Website ([`site-health.mjs`](site-health.mjs)) | daily | new broken pages or links, missing search basics, banned words, offer dates that have passed |
-| Domains ([`domains.mjs`](domains.mjs)) | daily | a certificate about to run out, or a DNS or email record that changed |
+| Website ([`site-health.mjs`](site-health.mjs)) | daily at 07:47 UTC, started by the outside timer | new broken pages or links, missing search basics, banned words, offer dates that have passed |
+| Domains ([`domains.mjs`](domains.mjs)) | daily at 07:47 UTC, started by the outside timer | a certificate about to run out, or a DNS or email record that changed |
 
 ## Uptime check
 
@@ -113,7 +113,9 @@ but send nothing and save nothing.
 
 GitHub's own timer is "best effort": it often runs a frequent schedule only a few times a day.
 So a free [Cloudflare Worker](timer/worker.mjs) starts the uptime check every 15 minutes instead.
-GitHub's own timer stays on as a backup.
+The uptime check it starts at 07:47 UTC also starts the daily checks (the `start-daily` job in
+`watch.yml`), because GitHub's own daily timer often runs late or not at all. GitHub's own timers
+stay on as a backup.
 
 The timer holds one GitHub key, for this repo's workflow runs only. If someone stole it, they could
 start, stop, re-run or delete this repo's check runs, wipe their saved state, or switch the checks
@@ -153,7 +155,8 @@ then make a new one with step 1 and replace the secret in step 5.
 click **Enable workflow**. If the runs are red, open the newest one to see why.
 
 **To pause a check:** Actions → pick the workflow → **⋯ → Disable workflow**. The daily checks switch
-back on the next Monday (the `keepalive` job does that). The uptime watch stays off until you click
+back on the next Monday (the `keepalive` job does that), and the timer does not start them while
+they are paused. The uptime watch stays off until you click
 **Enable workflow**, and the timer's starts fail meanwhile. To stop a check for good, remove it by
 pull request.
 
@@ -170,16 +173,24 @@ pull request.
 - The [outside timer](timer/worker.mjs) asks GitHub to run `watch.yml` every 15 minutes. The check
   saves the time of each run, so it notices when the gaps get long and says so. The timer's starts
   never run the `keepalive` job.
+- After the uptime check, [`daily-due.mjs`](daily-due.mjs) says whether it is the timer's 07:47 UTC
+  start (07:45 to 07:59, a start by GitHub's own timer never counts). Only then does the
+  `start-daily` job ask GitHub to run `daily.yml` from `main`. If GitHub's own timer runs it too,
+  the second run waits for the first and only reports what is new since then. You can also start the daily checks by
+  hand: Actions → **watch** → **Run workflow**, tick "daily" (or Actions → **daily** → **Run workflow**).
 - The `keepalive` job in `watch.yml` switches both schedules back on every Monday. GitHub turns
   schedules off in public repos after 60 days with no activity.
 - Every action is pinned to a full commit. The token can only read the repo; only `keepalive`
-  can switch the workflows on. Tests: `node --test`.
+  can switch the workflows on, and only `start-daily` can start `daily.yml`. Both run one GitHub
+  command and nothing from the repo. Tests: `node --test`.
 
 ## Limits
 
 - GitHub can start runs late when it is busy, and its own timer often skips most of them, which is
   why the outside timer exists. Alerts can still be slower than 15 minutes, so this is a backstop,
   not instant monitoring.
+- If the timer's 07:47 start is missed, or reaches GitHub after 08:00 UTC, the daily checks wait
+  for GitHub's own timer or the next morning.
 - It checks from outside only. It cannot see inside the server.
 - The website check reads the HTML the server sends. Text added later by scripts in the browser is
   not checked. The banned-word and offer-date checks are a safety net, not a full proofread.

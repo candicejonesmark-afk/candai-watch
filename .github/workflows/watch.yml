@@ -2,6 +2,8 @@
 # and sends a phone alert (ntfy) only when a site goes down or comes back. See README.md.
 # GitHub can run scheduled jobs late, or skip them when busy. A "still watching" message
 # comes once a week; if it stops, the watch has stopped.
+# The outside timer's 07:47 UTC start also starts the daily checks (job "start-daily"), because
+# GitHub's own daily timer often runs late or not at all.
 name: watch
 on:
   schedule:
@@ -14,6 +16,10 @@ on:
         description: Also switch both schedules back on (this happens every Monday anyway)
         type: boolean
         default: false
+      daily:
+        description: Also start the daily website and domain checks now (the timer does this at 07:47 UTC)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,6 +30,8 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      daily: ${{ steps.daily.outputs.daily }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -48,6 +56,37 @@ jobs:
         with:
           path: .watch-state
           key: watch-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Time for the daily checks?
+        id: daily
+        # Also after a failed uptime check: the daily checks do not depend on it.
+        if: ${{ !cancelled() }}
+        env:
+          START_DAILY: ${{ inputs.daily }}
+        run: node daily-due.mjs
+
+  start-daily:
+    # The outside timer's 07:47 UTC start (or a start by hand with "daily" ticked) asks GitHub to
+    # run daily.yml from main. If GitHub's own timer runs daily.yml as well, the second run waits
+    # for the first (concurrency group "daily") and only reports what is new since then. Only this
+    # job and keepalive get a write permission (to Actions only); the check jobs can only read.
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.daily == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Start the daily checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        # Paused by hand (Actions, Disable workflow): leave them off until the keepalive job switches them on.
+        run: |
+          if [ "$(gh api "repos/$REPO/actions/workflows/daily.yml" --jq .state)" = disabled_manually ]; then
+            echo "The daily checks are paused (switched off by hand), so they are not started."
+          else
+            gh api -X POST "repos/$REPO/actions/workflows/daily.yml/dispatches" -f ref=main
+          fi
 
   keepalive:
     # GitHub switches schedules off in a public repo after 60 days with no activity.
