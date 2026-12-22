@@ -177,7 +177,8 @@ pull request.
   saves the time of each run, so it notices when the gaps get long and says so. The timer's starts
   never run the `keepalive` job.
 - First in each watch run, [`extra-jobs.mjs`](extra-jobs.mjs) reads when GitHub received the start
-  (for a re-run, the time now). Only starts by the timer or by hand count, not GitHub's own timer:
+  (for a re-run, or if GitHub cannot say, the time now, with a warning in the run log). Only starts
+  by the timer or by hand count, not GitHub's own timer:
   - received from 07:45 to 07:59 UTC: the `start-daily` job asks GitHub to run `daily.yml` from
     `main` (once more after 15 seconds if GitHub refuses or does not answer);
   - received on a Monday from 08:15 to 08:29 UTC: the `keepalive` job runs. GitHub's own Monday
