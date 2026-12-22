@@ -51,7 +51,8 @@ other address on the site that those pages link to: pages, images, styles and sc
 
 The **first run** sends one summary ("Website check: first full check done") and lists everything in
 the run log. After that you only hear about **new** problems, one message per run. A page that does
-not answer, or answers with a server error, is only reported if it happens two days in a row.
+not answer, or answers with a server error, is only reported if it happens two days in a row
+(two runs in a row: an extra run started by hand counts as a day).
 
 After a change to the check itself (its address, hosts or caps in `site-health.json`, or the
 `RULES` number in `site-health.mjs`), the next run sends one summary again, "Website check: new
@@ -91,7 +92,7 @@ Other messages it can send:
 
 A change only counts when a second DNS server gives the same new answer. A record that cannot be
 looked up keeps its saved value, so a lookup failure never looks like a change. If a record cannot
-be checked two days running (the servers disagree, or do not answer), you get **DNS check stuck**
+be checked two days running (two runs in a row; the servers disagree, or do not answer), you get **DNS check stuck**
 once, because a change could be hiding there. If every lookup fails, you get one low-priority
 message: "Domain check could not run". If the check crashes, you get "Domain check stopped".
 Settings are in [`domains.json`](domains.json).
@@ -113,9 +114,11 @@ but send nothing and save nothing.
 
 GitHub's own timer is "best effort": it often runs a frequent schedule only a few times a day.
 So a free [Cloudflare Worker](timer/worker.mjs) starts the uptime check every 15 minutes instead.
-The uptime check it starts at 07:47 UTC also starts the daily checks (the `start-daily` job in
-`watch.yml`), because GitHub's own daily timer often runs late or not at all. GitHub's own timers
-stay on as a backup.
+Two of its starts also run extra jobs, because GitHub's own timer often runs them late or not at
+all: at 07:47 UTC every day the daily checks (job `start-daily` in `watch.yml`), and on Mondays at
+08:17 UTC the `keepalive` job. GitHub's own timer stays on as a backup for the uptime check and the
+keepalive. The daily checks have no schedule of their own, so they only run when the timer (or
+someone by hand) starts them.
 
 The timer holds one GitHub key, for this repo's workflow runs only. If someone stole it, they could
 start, stop, re-run or delete this repo's check runs, wipe their saved state, or switch the checks
@@ -173,24 +176,30 @@ pull request.
 - The [outside timer](timer/worker.mjs) asks GitHub to run `watch.yml` every 15 minutes. The check
   saves the time of each run, so it notices when the gaps get long and says so. The timer's starts
   never run the `keepalive` job.
-- After the uptime check, [`daily-due.mjs`](daily-due.mjs) says whether it is the timer's 07:47 UTC
-  start (07:45 to 07:59, a start by GitHub's own timer never counts). Only then does the
-  `start-daily` job ask GitHub to run `daily.yml` from `main`. If GitHub's own timer runs it too,
-  the second run waits for the first and only reports what is new since then. You can also start the daily checks by
-  hand: Actions → **watch** → **Run workflow**, tick "daily" (or Actions → **daily** → **Run workflow**).
-- The `keepalive` job in `watch.yml` switches both schedules back on every Monday. GitHub turns
-  schedules off in public repos after 60 days with no activity.
-- Every action is pinned to a full commit. The token can only read the repo; only `keepalive`
-  can switch the workflows on, and only `start-daily` can start `daily.yml`. Both run one GitHub
-  command and nothing from the repo. Tests: `node --test`.
+- First in each watch run, [`extra-jobs.mjs`](extra-jobs.mjs) reads the time. If the run was
+  started by the timer or by hand (not by GitHub's own timer): from 07:45 to 07:59 UTC the
+  `start-daily` job then asks GitHub to run `daily.yml` from `main` (once more after 15 seconds if
+  GitHub refuses or does not answer), and on Mondays from 08:15 to 08:29 UTC the `keepalive` job
+  runs. GitHub's own Monday schedule runs the keepalive too. The script cannot tell the timer from
+  a person, so a start by hand inside a window (Run workflow, or a re-run) also runs that job. To
+  run them at another time: Actions → **watch** → **Run workflow**, tick "daily" or "keepalive"
+  (or Actions → **daily** → **Run workflow**).
+- The `keepalive` job in `watch.yml` switches both workflows back on every Monday. GitHub turns
+  schedules off in public repos after 60 days with no activity, and the timer cannot start a
+  workflow that is switched off.
+- Every action is pinned to a full commit. The check job's token can only read the repo. Only
+  `keepalive` and `start-daily` get a write permission, to Actions only; they only call the GitHub
+  API with `gh` and run nothing from the repo. Tests: `node --test`.
 
 ## Limits
 
 - GitHub can start runs late when it is busy, and its own timer often skips most of them, which is
   why the outside timer exists. Alerts can still be slower than 15 minutes, so this is a backstop,
   not instant monitoring.
-- If the timer's 07:47 start is missed, or reaches GitHub after 08:00 UTC, the daily checks wait
-  for GitHub's own timer or the next morning.
+- The daily checks depend on the outside timer. If its 07:47 start is missed, starts more than
+  12 minutes late, or GitHub refuses to start `daily.yml` twice (the watch run then turns red),
+  they skip that day. If the timer stops, they stop too, until it is fixed ("Watch timer may have
+  stopped" says so).
 - It checks from outside only. It cannot see inside the server.
 - The website check reads the HTML the server sends. Text added later by scripts in the browser is
   not checked. The banned-word and offer-date checks are a safety net, not a full proofread.
