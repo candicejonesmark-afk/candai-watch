@@ -512,7 +512,8 @@ describe('repo hygiene', () => {
     const watch = readFileSync('.github/workflows/watch.yml', 'utf8');
     const check = jobOf(watch, 'check');
     assert.ok(check, 'check job');
-    assert.match(check, /^    outputs:\n      daily: \$\{\{ steps\.extra\.outputs\.daily \}\}\n      keepalive: \$\{\{ steps\.extra\.outputs\.keepalive \}\}\n    steps:\n/m);
+    // Read only: the code, and this repo's workflow runs (to see when its own run was started).
+    assert.match(check, /^    permissions:\n      contents: read\n      actions: read( #[^\n]*)?\n    outputs:\n      daily: \$\{\{ steps\.extra\.outputs\.daily \}\}\n      keepalive: \$\{\{ steps\.extra\.outputs\.keepalive \}\}\n    steps:\n/m);
     const steps = check.split(/\n(?=      - )/).slice(1);
     assert.match(steps[0], /uses: actions\/checkout@/);
     assert.match(steps[1], /uses: actions\/setup-node@/);
@@ -523,9 +524,11 @@ describe('repo hygiene', () => {
       '        env:',
       '          START_DAILY: ${{ inputs.daily }}',
       '          START_KEEPALIVE: ${{ inputs.keepalive }}',
+      '          GITHUB_TOKEN: ${{ github.token }}',
       '        run: node extra-jobs.mjs',
     ].join('\n'));
     assert.ok(steps.findIndex((s) => s.includes('run: node check.mjs')) > 2, 'the uptime check comes after it');
+    assert.equal([...watch.matchAll(/github\.token/g)].length, 3, 'the token goes only to extra-jobs.mjs, start-daily and keepalive');
     // The timer starts the watch with no inputs, so both boxes must be unticked unless someone ticks them.
     for (const box of ['keepalive', 'daily']) {
       assert.match(watch, new RegExp(`\\n      ${box}:\\n        description: [^\\n]+\\n        type: boolean\\n        default: false\\n`), box);

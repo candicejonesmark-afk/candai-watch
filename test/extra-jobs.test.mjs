@@ -1,13 +1,28 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DAILY, KEEPALIVE, dailyDue, keepaliveDue, main } from '../extra-jobs.mjs';
+import { API_TIMEOUT_MS, DAILY, KEEPALIVE, dailyDue, keepaliveDue, main, startedAt } from '../extra-jobs.mjs';
 
 const at = (iso) => new Date(iso);
 const outFile = () => join(mkdtempSync(join(tmpdir(), 'extra-jobs-')), 'out');
+const noFetch = async () => { throw new Error('the test must not reach the network'); };
+// main() without a key, so it goes by the time given (unless a test gives a key and a fake GitHub).
+const decide = (opts) => main({ token: '', repo: '', runId: '', attempt: '', fetchImpl: noFetch, ...opts });
+
+/** A fake GitHub API that answers one run's details. */
+function fakeGitHub(answer) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return typeof answer === 'function' ? answer() : answer;
+  };
+  return { calls, fetchImpl };
+}
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 // 28 Dec 2026 is a Monday; 22 Dec 2026 a Tuesday.
 const MONDAY = '2026-12-28';
 const TUESDAY = '2026-12-22';
@@ -91,14 +106,14 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     }
   });
 
-  it('a timer start in a window writes true for that job; GitHub\'s own timer never does', () => {
+  it('a timer start in a window writes true for that job; GitHub\'s own timer never does', async () => {
     const file = outFile();
     const lines = [];
     const log = (l) => lines.push(l);
-    main({ now: at(`${MONDAY}T07:47:25Z`), event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log });
-    main({ now: at(`${MONDAY}T08:17:25Z`), event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log });
-    main({ now: at(`${MONDAY}T07:47:25Z`), event: 'schedule', daily: '', keepalive: '', output: file, log });
-    main({ now: at(`${MONDAY}T08:17:25Z`), event: 'schedule', daily: 'true', keepalive: 'true', output: file, log });
+    await decide({ now: at(`${MONDAY}T07:47:25Z`), event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log });
+    await decide({ now: at(`${MONDAY}T08:17:25Z`), event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log });
+    await decide({ now: at(`${MONDAY}T07:47:25Z`), event: 'schedule', daily: '', keepalive: '', output: file, log });
+    await decide({ now: at(`${MONDAY}T08:17:25Z`), event: 'schedule', daily: 'true', keepalive: 'true', output: file, log });
     assert.equal(readFileSync(file, 'utf8'), [
       'daily=true', 'keepalive=false',
       'daily=false', 'keepalive=true',
@@ -113,23 +128,23 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     ]);
   });
 
-  it('no other event starts them, even in their windows with the boxes ticked', () => {
+  it('no other event starts them, even in their windows with the boxes ticked', async () => {
     const file = outFile();
     for (const event of ['push', 'pull_request', 'pull_request_target', 'workflow_run', 'repository_dispatch', '', undefined]) {
-      main({ now: at(`${MONDAY}T07:47:25Z`), event, daily: 'true', keepalive: 'true', output: file, log: () => {} });
-      main({ now: at(`${MONDAY}T08:17:25Z`), event, daily: 'true', keepalive: 'true', output: file, log: () => {} });
+      await decide({ now: at(`${MONDAY}T07:47:25Z`), event, daily: 'true', keepalive: 'true', output: file, log: () => {} });
+      await decide({ now: at(`${MONDAY}T08:17:25Z`), event, daily: 'true', keepalive: 'true', output: file, log: () => {} });
     }
     assert.equal(readFileSync(file, 'utf8'), 'daily=false\nkeepalive=false\n'.repeat(14));
   });
 
-  it('a start by hand with a box ticked starts that job at any time; unticked it waits for its window', () => {
+  it('a start by hand with a box ticked starts that job at any time; unticked it waits for its window', async () => {
     const file = outFile();
     const noon = at(`${TUESDAY}T12:00:00Z`);
-    main({ now: noon, event: 'workflow_dispatch', daily: 'true', keepalive: 'false', output: file, log: () => {} });
-    main({ now: noon, event: 'workflow_dispatch', daily: 'false', keepalive: 'true', output: file, log: () => {} });
-    main({ now: noon, event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log: () => {} });
-    main({ now: noon, event: 'workflow_dispatch', daily: undefined, keepalive: undefined, output: file, log: () => {} });
-    main({ now: noon, event: 'workflow_dispatch', daily: 'TRUE', keepalive: '1', output: file, log: () => {} });
+    await decide({ now: noon, event: 'workflow_dispatch', daily: 'true', keepalive: 'false', output: file, log: () => {} });
+    await decide({ now: noon, event: 'workflow_dispatch', daily: 'false', keepalive: 'true', output: file, log: () => {} });
+    await decide({ now: noon, event: 'workflow_dispatch', daily: 'false', keepalive: 'false', output: file, log: () => {} });
+    await decide({ now: noon, event: 'workflow_dispatch', daily: undefined, keepalive: undefined, output: file, log: () => {} });
+    await decide({ now: noon, event: 'workflow_dispatch', daily: 'TRUE', keepalive: '1', output: file, log: () => {} });
     assert.equal(readFileSync(file, 'utf8'), [
       'daily=true', 'keepalive=false',
       'daily=false', 'keepalive=true',
@@ -139,14 +154,137 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     ].join('\n'));
   });
 
-  it('keeps what the output file already holds, and writes nothing when there is no output file', () => {
+  it('keeps what the output file already holds, and writes nothing when there is no output file', async () => {
     const file = outFile();
     writeFileSync(file, 'other=1\n');
-    assert.equal(main({ now: at(`${TUESDAY}T07:47:00Z`), event: 'workflow_dispatch', output: file, log: () => {} }), 0);
+    assert.equal(await decide({ now: at(`${TUESDAY}T07:47:00Z`), event: 'workflow_dispatch', output: file, log: () => {} }), 0);
     assert.equal(readFileSync(file, 'utf8'), 'other=1\ndaily=true\nkeepalive=false\n');
     const lines = [];
-    assert.equal(main({ now: at(`${TUESDAY}T07:47:00Z`), event: 'workflow_dispatch', output: '', log: (l) => lines.push(l) }), 0);
+    assert.equal(await decide({ now: at(`${TUESDAY}T07:47:00Z`), event: 'workflow_dispatch', output: '', log: (l) => lines.push(l) }), 0);
     assert.deepEqual(lines, ['Starting the daily checks after the uptime check.', 'Not the time for the keepalive.']);
+  });
+
+  it('goes by when GitHub received the start (the run\'s created_at), so a long wait for a machine does not miss the window', async () => {
+    const gh = fakeGitHub(json({ id: 123, created_at: `${TUESDAY}T07:47:25Z` }));
+    const file = outFile();
+    const lines = [];
+    // The job only got a machine at 08:05, 18 minutes after the timer's 07:47 start reached GitHub.
+    await main({ now: at(`${TUESDAY}T08:05:00Z`), event: 'workflow_dispatch', repo: 'o/r', runId: '123', attempt: '1', token: 'tok-secret', output: file, fetchImpl: gh.fetchImpl, log: (l) => lines.push(l) });
+    assert.equal(readFileSync(file, 'utf8'), 'daily=true\nkeepalive=false\n');
+    assert.equal(gh.calls.length, 1);
+    assert.equal(gh.calls[0].url, 'https://api.github.com/repos/o/r/actions/runs/123');
+    assert.equal(gh.calls[0].init.headers.authorization, 'Bearer tok-secret');
+    assert.equal(gh.calls[0].init.method, undefined); // a plain GET
+    assert.ok(gh.calls[0].init.signal, 'with a time limit');
+    assert.ok(!lines.join('\n').includes('tok-secret'));
+    // The same for the Monday keepalive: received at 08:17, a machine only at 08:40.
+    const monday = fakeGitHub(json({ created_at: `${MONDAY}T08:17:25Z` }));
+    const file2 = outFile();
+    await main({ now: at(`${MONDAY}T08:40:00Z`), event: 'workflow_dispatch', repo: 'o/r', runId: '7', attempt: '1', token: 'tok', output: file2, fetchImpl: monday.fetchImpl, log: () => {} });
+    assert.equal(readFileSync(file2, 'utf8'), 'daily=false\nkeepalive=true\n');
+  });
+
+  it('a start by GitHub\'s own timer does not ask GitHub at all', async () => {
+    const file = outFile();
+    const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:25Z` }));
+    const lines = [];
+    await main({ now: at(`${TUESDAY}T07:47:00Z`), event: 'schedule', repo: 'o/r', runId: '123', attempt: '1', token: 'tok', output: file, fetchImpl: gh.fetchImpl, log: (l) => lines.push(l) });
+    assert.equal(readFileSync(file, 'utf8'), 'daily=false\nkeepalive=false\n');
+    assert.equal(gh.calls.length, 0);
+    assert.ok(!lines.some((l) => l.startsWith('::warning::')));
+  });
+
+  it('a re-run goes by the time now, not by when the first attempt was started', async () => {
+    const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:25Z` }));
+    const noon = at(`${TUESDAY}T12:00:00Z`);
+    assert.equal(await startedAt({ repo: 'o/r', runId: '123', attempt: '2', token: 'tok', now: noon, fetchImpl: gh.fetchImpl }), noon);
+    assert.equal(gh.calls.length, 0);
+    const file = outFile();
+    await main({ now: noon, event: 'workflow_dispatch', repo: 'o/r', runId: '123', attempt: '2', token: 'tok', output: file, fetchImpl: gh.fetchImpl, log: () => {} });
+    assert.equal(readFileSync(file, 'utf8'), 'daily=false\nkeepalive=false\n');
+  });
+
+  it('without a key, the repo or the run number it goes by the time now and asks nothing', async () => {
+    const now = at(`${TUESDAY}T07:50:00Z`);
+    for (const missing of [{ token: '' }, { repo: '' }, { runId: '' }, { attempt: '' }, { token: undefined }]) {
+      const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:25Z` }));
+      const lines = [];
+      const args = { repo: 'o/r', runId: '123', attempt: '1', token: 'tok', now, fetchImpl: gh.fetchImpl, log: (l) => lines.push(l), ...missing };
+      assert.equal(await startedAt(args), now, JSON.stringify(missing));
+      assert.equal(gh.calls.length, 0, JSON.stringify(missing));
+      assert.deepEqual(lines, [], JSON.stringify(missing));
+    }
+  });
+
+  it('if GitHub cannot say, it goes by the time now and warns in the run log, without the key', async () => {
+    const now = at(`${TUESDAY}T07:50:00Z`);
+    const cases = [
+      [() => json({ message: 'Resource not accessible by integration' }, 403), /GitHub answered HTTP 403/],
+      [() => json({}, 500), /GitHub answered HTTP 500/],
+      [() => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNRESET' } }); }, /connection reset/],
+      [() => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); }, new RegExp(`no answer within ${API_TIMEOUT_MS / 1000} seconds`)],
+      [() => new Response('not json', { status: 200 }), /\(/],
+      [() => json({ id: 1 }), /no usable start time/],
+      [() => json({ created_at: 'yesterday' }), /no usable start time/],
+      [() => json({ created_at: `${TUESDAY}T07:52:00Z` }), /no usable start time/], // 2 minutes in the future
+      [() => json({ created_at: '2026-12-20T07:47:00Z' }), /no usable start time/], // 2 days ago
+      [() => json(null), /no usable start time/],
+    ];
+    for (const [answer, why] of cases) {
+      const lines = [];
+      const gh = fakeGitHub(answer);
+      const got = await startedAt({ repo: 'o/r', runId: '123', attempt: '1', token: 'tok-secret', now, fetchImpl: gh.fetchImpl, log: (l) => lines.push(l) });
+      assert.equal(got, now, String(why));
+      assert.equal(lines.length, 1, String(why));
+      assert.match(lines[0], /^::warning::Could not read when this run was started \(/);
+      assert.match(lines[0], why);
+      assert.match(lines[0], /, so the time now is used\.$/);
+      assert.ok(!lines[0].includes('tok-secret'));
+    }
+  });
+
+  it('a start time up to a minute ahead of this machine\'s clock still counts (clocks differ a little)', async () => {
+    const now = at(`${TUESDAY}T07:47:00Z`);
+    const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:50Z` }));
+    assert.equal((await startedAt({ repo: 'o/r', runId: '1', attempt: '1', token: 'tok', now, fetchImpl: gh.fetchImpl, log: () => {} })).toISOString(), `${TUESDAY}T07:47:50.000Z`);
+    const old = fakeGitHub(json({ created_at: `${TUESDAY}T00:00:00Z` }));
+    assert.equal((await startedAt({ repo: 'o/r', runId: '1', attempt: '1', token: 'tok', now, fetchImpl: old.fetchImpl, log: () => {} })).toISOString(), `${TUESDAY}T00:00:00.000Z`);
+  });
+
+  it('as the workflow runs it: asks GitHub (GITHUB_API_URL) with GITHUB_TOKEN for this run (GITHUB_REPOSITORY, GITHUB_RUN_ID), first attempts only', async () => {
+    // The most recent 07:47:25 UTC: always within the last day, and always inside the daily window.
+    const now = Date.now();
+    let start = new Date(now);
+    start.setUTCHours(7, 47, 25, 0);
+    if (start.getTime() > now) start = new Date(start.getTime() - 86_400_000);
+    const seen = [];
+    const server = createServer((req, res) => {
+      seen.push({ url: req.url, auth: req.headers.authorization, method: req.method });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 42, created_at: start.toISOString() }));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const api = `http://127.0.0.1:${server.address().port}`;
+    const run = (env) => new Promise((done) => {
+      const file = outFile();
+      execFile(process.execPath, [resolve('extra-jobs.mjs')], {
+        env: { PATH: process.env.PATH, GITHUB_OUTPUT: file, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_API_URL: api, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '42', GITHUB_TOKEN: 'tok-secret', ...env },
+        timeout: 30_000,
+      }, (err, stdout, stderr) => done({ code: err ? err.code : 0, out: `${stdout}${stderr}`, written: existsSync(file) ? readFileSync(file, 'utf8') : null }));
+    });
+    try {
+      const first = await run({ GITHUB_RUN_ATTEMPT: '1' });
+      assert.equal(first.code, 0, first.out);
+      assert.equal(first.written, 'daily=true\nkeepalive=false\n', first.out);
+      assert.deepEqual(seen, [{ url: '/repos/o/r/actions/runs/42', auth: 'Bearer tok-secret', method: 'GET' }]);
+      assert.ok(!first.out.includes('tok-secret'));
+      // A re-run goes by the time now and asks nothing.
+      const again = await run({ GITHUB_RUN_ATTEMPT: '2' });
+      assert.equal(again.code, 0, again.out);
+      assert.equal(seen.length, 1);
+    } finally {
+      server.close();
+    }
   });
 
   it('as the workflow runs it: reads the event, both boxes and the output file from its environment', () => {

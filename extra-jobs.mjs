@@ -4,9 +4,12 @@
 //   keepalive: switching both workflows on again (job "keepalive"), at its Monday 08:17 UTC start
 // GitHub's own timer often runs late or not at all, so the outside timer's starts do this.
 // watch.yml runs this first in the check job and writes the answers as the step outputs "daily"
-// and "keepalive". No dependencies.
+// and "keepalive". It goes by when GitHub received the start, not by when the job got a machine,
+// so a long wait for a machine or behind another watch run does not make it miss a window.
+// No dependencies.
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { describeError } from './check.mjs';
 
 // The outside timer starts the watch at minutes 2, 17, 32 and 47 of every hour (UTC). Each window
 // runs from 2 minutes before one of its starts to 13 minutes after it, so it holds that start and
@@ -29,23 +32,61 @@ export function keepaliveDue(now = new Date()) {
   return now.getUTCDay() === KEEPALIVE.weekday && m >= KEEPALIVE.from && m < KEEPALIVE.until;
 }
 
+export const API_TIMEOUT_MS = 10_000;
+
+/**
+ * When this run was started: for a first attempt, when GitHub received the start (the run's
+ * created_at); for a re-run, now (someone is re-running it now). Falls back to now, with a warning
+ * in the run log, if GitHub cannot say. The key is only sent to GitHub and never printed.
+ */
+export async function startedAt({ repo, runId, attempt, token, apiUrl = 'https://api.github.com', now = new Date(), fetchImpl = fetch, log = console.log }) {
+  if (attempt !== '1' || !repo || !runId || !token) return now;
+  try {
+    const res = await fetchImpl(`${apiUrl}/repos/${repo}/actions/runs/${runId}`, {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28',
+      },
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`GitHub answered HTTP ${res.status}`);
+    const created = Date.parse((await res.json())?.created_at);
+    // A start from the future, or from more than a day ago, is not this run's: use now.
+    if (!Number.isFinite(created) || created > now.getTime() + 60_000 || created < now.getTime() - 86_400_000) {
+      throw new Error('GitHub gave no usable start time');
+    }
+    return new Date(created);
+  } catch (e) {
+    log(`::warning::Could not read when this run was started (${describeError(e, API_TIMEOUT_MS)}), so the time now is used.`);
+    return now;
+  }
+}
+
 /**
  * Only a start by the outside timer or by hand (event workflow_dispatch) can start an extra job:
  * in its window, or at any time when started by hand with its box ticked. A start by GitHub's own
  * timer (event schedule) never does; watch.yml runs the keepalive for GitHub's own Monday schedule.
  */
-export function main({
+export async function main({
   now = new Date(),
   event = process.env.GITHUB_EVENT_NAME,
   daily = process.env.START_DAILY,
   keepalive = process.env.START_KEEPALIVE,
+  repo = process.env.GITHUB_REPOSITORY,
+  runId = process.env.GITHUB_RUN_ID,
+  attempt = process.env.GITHUB_RUN_ATTEMPT,
+  token = process.env.GITHUB_TOKEN,
+  apiUrl = process.env.GITHUB_API_URL || undefined, // set by GitHub on its machines
   output = process.env.GITHUB_OUTPUT,
+  fetchImpl = fetch,
   log = console.log,
 } = {}) {
   const started = event === 'workflow_dispatch';
+  const at = started ? await startedAt({ repo, runId, attempt, token, apiUrl, now, fetchImpl, log }) : now;
   const due = {
-    daily: started && (daily === 'true' || dailyDue(now)),
-    keepalive: started && (keepalive === 'true' || keepaliveDue(now)),
+    daily: started && (daily === 'true' || dailyDue(at)),
+    keepalive: started && (keepalive === 'true' || keepaliveDue(at)),
   };
   if (output) appendFileSync(output, `daily=${due.daily}\nkeepalive=${due.keepalive}\n`);
   log(due.daily ? 'Starting the daily checks after the uptime check.' : 'Not the time for the daily checks.');
@@ -54,5 +95,5 @@ export function main({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = main();
+  process.exitCode = await main();
 }

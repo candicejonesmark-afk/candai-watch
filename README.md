@@ -176,18 +176,21 @@ pull request.
 - The [outside timer](timer/worker.mjs) asks GitHub to run `watch.yml` every 15 minutes. The check
   saves the time of each run, so it notices when the gaps get long and says so. The timer's starts
   never run the `keepalive` job.
-- First in each watch run, [`extra-jobs.mjs`](extra-jobs.mjs) reads the time. If the run was
-  started by the timer or by hand (not by GitHub's own timer): from 07:45 to 07:59 UTC the
-  `start-daily` job then asks GitHub to run `daily.yml` from `main` (once more after 15 seconds if
-  GitHub refuses or does not answer), and on Mondays from 08:15 to 08:29 UTC the `keepalive` job
-  runs. GitHub's own Monday schedule runs the keepalive too. The script cannot tell the timer from
-  a person, so a start by hand inside a window (Run workflow, or a re-run) also runs that job. To
-  run them at another time: Actions → **watch** → **Run workflow**, tick "daily" or "keepalive"
-  (or Actions → **daily** → **Run workflow**).
+- First in each watch run, [`extra-jobs.mjs`](extra-jobs.mjs) reads when GitHub received the start
+  (for a re-run, the time now). Only starts by the timer or by hand count, not GitHub's own timer:
+  - received from 07:45 to 07:59 UTC: the `start-daily` job asks GitHub to run `daily.yml` from
+    `main` (once more after 15 seconds if GitHub refuses or does not answer);
+  - received on a Monday from 08:15 to 08:29 UTC: the `keepalive` job runs. GitHub's own Monday
+    schedule runs it too.
+
+  The script cannot tell the timer from a person, so a start by hand inside a window (Run workflow,
+  or a re-run) also runs that job. To run them at another time: Actions → **watch** → **Run
+  workflow**, tick "daily" or "keepalive" (or Actions → **daily** → **Run workflow**).
 - The `keepalive` job in `watch.yml` switches both workflows back on every Monday. GitHub turns
   schedules off in public repos after 60 days with no activity, and the timer cannot start a
   workflow that is switched off.
-- Every action is pinned to a full commit. The check job's token can only read the repo. Only
+- Every action is pinned to a full commit. The check job's token can only read: the code, and
+  this repo's workflow runs (to see when its own run was started). Only
   `keepalive` and `start-daily` get a write permission, to Actions only; they only call the GitHub
   API with `gh` and run nothing from the repo. Tests: `node --test`.
 
@@ -196,8 +199,8 @@ pull request.
 - GitHub can start runs late when it is busy, and its own timer often skips most of them, which is
   why the outside timer exists. Alerts can still be slower than 15 minutes, so this is a backstop,
   not instant monitoring.
-- The daily checks depend on the outside timer. If its 07:47 start is missed, starts more than
-  12 minutes late, or GitHub refuses to start `daily.yml` twice (the watch run then turns red),
+- The daily checks depend on the outside timer. If its 07:47 start is missed, reaches GitHub more
+  than 12 minutes late, or GitHub refuses to start `daily.yml` twice (the watch run then turns red),
   they skip that day. If the timer stops, they stop too, until it is fixed ("Watch timer may have
   stopped" says so).
 - It checks from outside only. It cannot see inside the server.

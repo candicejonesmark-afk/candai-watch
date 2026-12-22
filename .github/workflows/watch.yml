@@ -31,6 +31,9 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # extra-jobs.mjs reads when GitHub received this run's start
     outputs:
       daily: ${{ steps.extra.outputs.daily }}
       keepalive: ${{ steps.extra.outputs.keepalive }}
@@ -43,11 +46,12 @@ jobs:
           node-version: 22
       - name: Which extra jobs to start
         id: extra
-        # First, so the time is read as soon as the run starts. If it fails, the uptime check still runs.
+        # If this fails, the uptime check still runs.
         continue-on-error: true
         env:
           START_DAILY: ${{ inputs.daily }}
           START_KEEPALIVE: ${{ inputs.keepalive }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: node extra-jobs.mjs
       - name: Load the last saved state
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
