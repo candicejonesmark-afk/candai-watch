@@ -202,8 +202,14 @@ pull request.
   not instant monitoring.
 - The daily checks depend on the outside timer. If its 07:47 start is missed, reaches GitHub more
   than 12 minutes late, or GitHub refuses to start `daily.yml` twice (the watch run then turns red),
-  they skip that day. If the timer stops, they stop too, until it is fixed ("Watch timer may have
-  stopped" says so).
+  they skip that day. They also skip it if the 07:47 run is still waiting behind an earlier watch
+  run when the next start arrives: GitHub then cancels the waiting run, as only one can wait. That
+  needs an earlier run to take more than about 15 minutes, which only happens when GitHub is very
+  slow to find a machine. If the timer stops, they stop too, until it is fixed ("Watch timer may
+  have stopped" says so).
+- If GitHub takes the timer's 07:47 start but its answer is lost, the timer asks again, and the
+  daily checks run twice that day. A problem seen in both runs then counts as two days running, so
+  it is reported a day early.
 - It checks from outside only. It cannot see inside the server.
 - The website check reads the HTML the server sends. Text added later by scripts in the browser is
   not checked. The banned-word and offer-date checks are a safety net, not a full proofread.

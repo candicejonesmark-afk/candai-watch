@@ -527,8 +527,20 @@ describe('repo hygiene', () => {
       '          GITHUB_TOKEN: ${{ github.token }}',
       '        run: node extra-jobs.mjs',
     ].join('\n'));
-    assert.ok(steps.findIndex((s) => s.includes('run: node check.mjs')) > 2, 'the uptime check comes after it');
-    assert.equal([...watch.matchAll(/github\.token/g)].length, 3, 'the token goes only to extra-jobs.mjs, start-daily and keepalive');
+    const uptime = steps.findIndex((s) => s.includes('run: node check.mjs'));
+    assert.ok(uptime > 2, 'the uptime check comes after it');
+    // The uptime check gets the alert topic and a link to its run, never the workflow token.
+    assert.equal(steps[uptime], [
+      '      - name: Check the sites',
+      '        env:',
+      '          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}',
+      '          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+      '        run: node check.mjs',
+    ].join('\n'));
+    // The token, however it is written, goes only to extra-jobs.mjs, start-daily and keepalive.
+    const tokenRefs = [...watch.matchAll(/github\s*\.\s*token|github\s*\[|secrets\s*\.\s*github_token|secrets\s*\[|tojson\s*\(\s*(?:secrets|github)\b/gi)];
+    assert.deepEqual(tokenRefs.map((m) => m[0]), ['github.token', 'github.token', 'github.token']);
+    assert.ok(!readFileSync('extra-jobs.mjs', 'utf8').includes('GITHUB_ENV'), 'extra-jobs.mjs passes nothing on to later steps but its two answers');
     // The timer starts the watch with no inputs, so both boxes must be unticked unless someone ticks them.
     for (const box of ['keepalive', 'daily']) {
       assert.match(watch, new RegExp(`\\n      ${box}:\\n        description: [^\\n]+\\n        type: boolean\\n        default: false\\n`), box);

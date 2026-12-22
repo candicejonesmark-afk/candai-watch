@@ -176,6 +176,7 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     assert.equal(gh.calls[0].init.headers.authorization, 'Bearer tok-secret');
     assert.equal(gh.calls[0].init.method, undefined); // a plain GET
     assert.ok(gh.calls[0].init.signal, 'with a time limit');
+    assert.equal(gh.calls[0].init.redirect, 'error', 'an answer that sends it elsewhere is not followed');
     assert.ok(lines.includes('Going by 2026-12-22 07:47 UTC.'), lines.join('\n'));
     assert.ok(!lines.join('\n').includes('tok-secret'));
     // The same for the Monday keepalive: received at 08:17, a machine only at 08:40.
@@ -183,6 +184,24 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     const file2 = outFile();
     await main({ now: at(`${MONDAY}T08:40:00Z`), event: 'workflow_dispatch', repo: 'o/r', runId: '7', attempt: '1', token: 'tok', output: file2, fetchImpl: monday.fetchImpl, log: () => {} });
     assert.equal(readFileSync(file2, 'utf8'), 'daily=false\nkeepalive=true\n');
+  });
+
+  it('sends nothing when this run\'s name, number or key looks odd, and never prints the key', async () => {
+    const now = at(`${TUESDAY}T07:50:00Z`);
+    const odd = [{ token: 'tok\nsecret' }, { token: 'tok secret' }, { token: 'tok\u0000secret' }, { token: 'tok:secret' },
+      { repo: 'o/r/../x' }, { repo: 'evil.example' }, { repo: 'o/r?x=1' }, { runId: '12a' }, { runId: '../1' }, { runId: '1 2' }];
+    for (const change of odd) {
+      const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:25Z` }));
+      const lines = [];
+      const args = { repo: 'o/r', runId: '123', attempt: '1', token: 'tok', now, fetchImpl: gh.fetchImpl, log: (l) => lines.push(l), ...change };
+      assert.equal(await startedAt(args), now, JSON.stringify(change));
+      assert.equal(gh.calls.length, 0, JSON.stringify(change));
+      assert.deepEqual(lines, ["::warning::This run's name, number or key looks odd, so the time now is used."], JSON.stringify(change));
+    }
+    // Plain values of the kinds GitHub uses still ask.
+    const gh = fakeGitHub(json({ created_at: `${TUESDAY}T07:47:25Z` }));
+    await startedAt({ repo: 'my-org.x/repo_name-2', runId: '51019311965', attempt: '1', token: 'ghs_AbC123', now, fetchImpl: gh.fetchImpl, log: () => {} });
+    assert.equal(gh.calls.length, 1);
   });
 
   it('a start by GitHub\'s own timer does not ask GitHub at all', async () => {
@@ -261,6 +280,11 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     const seen = [];
     const server = createServer((req, res) => {
       seen.push({ url: req.url, auth: req.headers.authorization, method: req.method });
+      if (req.url === '/repos/o/r/actions/runs/43') {
+        res.writeHead(302, { location: '/repos/o/r/actions/runs/42' });
+        res.end();
+        return;
+      }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ id: 42, created_at: start.toISOString() }));
     });
@@ -283,6 +307,13 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
       const again = await run({ GITHUB_RUN_ATTEMPT: '2' });
       assert.equal(again.code, 0, again.out);
       assert.equal(seen.length, 1);
+      // An answer that sends it elsewhere is not followed: the time now is used, with a warning.
+      const moved = await run({ GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '43' });
+      assert.equal(moved.code, 0, moved.out);
+      assert.deepEqual(seen.map((s) => s.url), ['/repos/o/r/actions/runs/42', '/repos/o/r/actions/runs/43']);
+      assert.match(moved.out, /::warning::Could not read when this run was started/);
+      assert.match(moved.written, /^daily=(true|false)\nkeepalive=(true|false)\n$/);
+      assert.ok(!moved.out.includes('tok-secret'));
     } finally {
       server.close();
     }

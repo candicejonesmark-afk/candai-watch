@@ -5,7 +5,8 @@
 // GitHub's own timer often runs late or not at all, so the outside timer's starts do this.
 // watch.yml runs this first in the check job and writes the answers as the step outputs "daily"
 // and "keepalive". It goes by when GitHub received the start, not by when the job got a machine,
-// so a long wait for a machine or behind another watch run does not make it miss a window.
+// so a wait for a machine does not make it miss a window. (A run still waiting behind another
+// watch run when the next start arrives is cancelled by GitHub: README, "Limits".)
 // No dependencies.
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -37,10 +38,16 @@ export const API_TIMEOUT_MS = 10_000;
 /**
  * When this run was started: for a first attempt, when GitHub received the start (the run's
  * created_at); for a re-run, now (someone is re-running it now). Falls back to now, with a warning
- * in the run log, if GitHub cannot say. The key is only sent to GitHub and never printed.
+ * in the run log, if GitHub cannot say or this run's details look odd. The key is only sent to
+ * GitHub and never printed.
  */
 export async function startedAt({ repo, runId, attempt, token, apiUrl = 'https://api.github.com', now = new Date(), fetchImpl = fetch, log = console.log }) {
   if (attempt !== '1' || !repo || !runId || !token) return now;
+  // Only plain values go into the address and the header, so nothing odd is sent or printed.
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^\d+$/.test(runId) || !/^[\w.-]+$/.test(token)) {
+    log("::warning::This run's name, number or key looks odd, so the time now is used.");
+    return now;
+  }
   try {
     const res = await fetchImpl(`${apiUrl}/repos/${repo}/actions/runs/${runId}`, {
       headers: {
@@ -48,6 +55,7 @@ export async function startedAt({ repo, runId, attempt, token, apiUrl = 'https:/
         accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',
       },
+      redirect: 'error', // only GitHub's own answer counts
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`GitHub answered HTTP ${res.status}`);
