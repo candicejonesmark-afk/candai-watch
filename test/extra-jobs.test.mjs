@@ -121,8 +121,8 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
       'daily=false', 'keepalive=false', '',
     ].join('\n'));
     assert.deepEqual(lines, [
-      'Starting the daily checks after the uptime check.', 'Not the time for the keepalive.',
-      'Not the time for the daily checks.', 'Switching both workflows on again after the uptime check.',
+      'Going by 2026-12-28 07:47 UTC.', 'Starting the daily checks after the uptime check.', 'Not the time for the keepalive.',
+      'Going by 2026-12-28 08:17 UTC.', 'Not the time for the daily checks.', 'Switching both workflows on again after the uptime check.',
       'Not the time for the daily checks.', 'Not the time for the keepalive.',
       'Not the time for the daily checks.', 'Not the time for the keepalive.',
     ]);
@@ -161,7 +161,7 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     assert.equal(readFileSync(file, 'utf8'), 'other=1\ndaily=true\nkeepalive=false\n');
     const lines = [];
     assert.equal(await decide({ now: at(`${TUESDAY}T07:47:00Z`), event: 'workflow_dispatch', output: '', log: (l) => lines.push(l) }), 0);
-    assert.deepEqual(lines, ['Starting the daily checks after the uptime check.', 'Not the time for the keepalive.']);
+    assert.deepEqual(lines, ['Going by 2026-12-22 07:47 UTC.', 'Starting the daily checks after the uptime check.', 'Not the time for the keepalive.']);
   });
 
   it('goes by when GitHub received the start (the run\'s created_at), so a long wait for a machine does not miss the window', async () => {
@@ -176,6 +176,7 @@ describe('which extra jobs a watch run starts (extra-jobs.mjs)', () => {
     assert.equal(gh.calls[0].init.headers.authorization, 'Bearer tok-secret');
     assert.equal(gh.calls[0].init.method, undefined); // a plain GET
     assert.ok(gh.calls[0].init.signal, 'with a time limit');
+    assert.ok(lines.includes('Going by 2026-12-22 07:47 UTC.'), lines.join('\n'));
     assert.ok(!lines.join('\n').includes('tok-secret'));
     // The same for the Monday keepalive: received at 08:17, a machine only at 08:40.
     const monday = fakeGitHub(json({ created_at: `${MONDAY}T08:17:25Z` }));

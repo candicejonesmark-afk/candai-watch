@@ -84,6 +84,7 @@ export async function main({
 } = {}) {
   const started = event === 'workflow_dispatch';
   const at = started ? await startedAt({ repo, runId, attempt, token, apiUrl, now, fetchImpl, log }) : now;
+  if (started) log(`Going by ${at.toISOString().slice(0, 16).replace('T', ' ')} UTC.`);
   const due = {
     daily: started && (daily === 'true' || dailyDue(at)),
     keepalive: started && (keepalive === 'true' || keepaliveDue(at)),
